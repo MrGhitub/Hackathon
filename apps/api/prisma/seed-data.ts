@@ -322,6 +322,32 @@ export async function seedDatabase(prismaClient: PrismaClient): Promise<void> {
       });
     }
 
+    // Expéditeurs jamais vus utilisés par la variante EVASION (§11.2)
+    for (let i = 1; i <= 30; i++) {
+      const n = String(i).padStart(2, '0');
+      const createdAt = ago((60 + i * 5) * DAYS);
+      await prisma.customer.create({
+        data: {
+          id: `evasion-victim-${n}`,
+          name: `Expéditeur Inconnu ${i}`,
+          phone: `+2438130000${n}`,
+          lang: i % 2 === 0 ? 'ln' : 'fr',
+          balance: 100000,
+          avgInflow: 100,
+          role: 'VICTIM',
+          status: 'ACTIVE',
+          createdAt,
+          devices: {
+            create: {
+              deviceId: `dev-evasion-victim-${n}`,
+              active: true,
+              firstSeen: createdAt,
+            },
+          },
+        },
+      });
+    }
+
     // Base rules M3..M9
     for (const rule of BASE_RULES) {
       await prisma.rule.create({ data: rule });

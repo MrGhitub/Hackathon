@@ -68,6 +68,10 @@ model Alert {
   explanation String?
   status      String   @default("OPEN")
   createdAt   DateTime @default(now())
+  // ajout Bleu/Vert : niveau de gravité (1 | 2 | 3), escalade aux ingénieurs, playbooks déclenchés
+  severity    Int      @default(2)
+  escalated   Boolean  @default(false)
+  playbooks   String   @default("[]")
 }
 
 model PendingAction {
@@ -78,6 +82,11 @@ model PendingAction {
   rationale String
   status    String   @default("PENDING")
   createdAt DateTime @default(now())
+  // ajout Bleu/Vert : 2 = exécutée seule à autoAt sans décision ; 3 = attend un ingénieur
+  level      Int       @default(3)
+  autoAt     DateTime?
+  playbookId String?
+  decidedBy  String?
 }
 
 model Rule {
@@ -100,6 +109,8 @@ model Notification {
   txId      String?
   answer    String?
   createdAt DateTime @default(now())
+  // ajout Bleu/Vert : titre affiché dans le téléphone
+  title     String   @default("MOKENGELI")
 }
 
 model Event {
@@ -110,4 +121,52 @@ model Event {
   payload       String
   scenarioRunId String?
   createdAt     DateTime @default(now())
+}
+
+// ---------------------------------------------------------------------------
+// Ajouts Bleu/Vert (module src/bleu-vert) : nouvelles tables, aucune table existante modifiée
+// à part les colonnes optionnelles ci-dessus.
+
+// Document de politique de sécurité importé
+model Policy {
+  id        String   @id @default(cuid())
+  name      String
+  filename  String?
+  text      String
+  mode      String   @default("PARSER") // LLM | PARSER | SEED
+  report    String   @default("[]")
+  createdAt DateTime @default(now())
+}
+
+// Playbook = conditions + niveau de gravité + actions (liste fermée)
+model Playbook {
+  id          String   @id // PB-01...
+  policyId    String?
+  name        String
+  description String   @default("")
+  conditions  String // JSON Condition[]
+  severity    Int // 1 | 2 | 3
+  actions     String // JSON PlaybookAction[]
+  status      String   @default("PROPOSED") // PROPOSED | ACTIVE | DISABLED
+  excerpt     String?
+  backtest    String?
+  createdAt   DateTime @default(now())
+}
+
+// Journal de toutes les actions exécutées, avec de quoi les annuler
+model ActionLog {
+  id           String    @id @default(cuid())
+  alertId      String?
+  playbookId   String?
+  name         String
+  args         String
+  level        Int       @default(1)
+  mode         String // AUTO | AFTER_DELAY | APPROVED
+  actor        String // BLUE | HUMAN
+  summary      String
+  undo         String?
+  status       String    @default("DONE") // DONE | ROLLED_BACK
+  rolledBackAt DateTime?
+  rollbackNote String?
+  createdAt    DateTime  @default(now())
 }

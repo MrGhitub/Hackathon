@@ -1,0 +1,38 @@
+@import "tailwindcss";
+
+@theme {
+  --font-sans: Lato, system-ui, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, monospace;
+  --color-bg: #1B1D21;
+  --color-bar: #121417;
+  --color-panel: #24272C;
+  --color-panel2: #2E3137;
+  --color-head: #1E2024;
+  --color-line: #33363C;
+  --color-line2: #2A2D32;
+  --color-ink: #E6E7E9;
+  --color-mute: #A6ACB4;
+  --color-dim: #8A9099;
+  --color-link: #4D9BFF;
+  --color-brand: #2F7BF5;
+  --color-hi: #D93A3A;
+  --color-hi2: #E5484D;
+  --color-med: #F0C24B;
+  --color-ok: #3FB97C;
+  --color-violet: #7C6CF0;
+}
+
+html, body, #root { min-height: 100%; }
+body { margin: 0; background: var(--color-bg); color: var(--color-ink); font-size: 15px; }
+button { cursor: pointer; }
+
+.react-flow__controls-button { background: #24272C; border-bottom-color: #33363C; fill: #E6E7E9; }
+.react-flow__controls-button:hover { background: #2E3137; }
+.react-flow__edge-textbg { fill: #1B1D21; }
+
+/* barre de progression fine en haut de l'écran pendant une action */
+@keyframes mk-progress { 0% { transform: translateX(-100%); } 100% { transform: translateX(300%); } }
+.mk-progress { animation: mk-progress 1.1s ease-in-out infinite; }
+/* incident qui vient d'apparaître ou d'être mis à jour */
+@keyframes mk-flash { 0% { background-color: rgba(47, 123, 245, .35); } 100% { background-color: transparent; } }
+.mk-flash { animation: mk-flash 2.5s ease-out 1; }

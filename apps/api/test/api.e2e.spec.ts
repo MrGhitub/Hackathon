@@ -182,4 +182,35 @@ describe('MOKENGELI Backend E2E', () => {
     const flaggedNodes = graph.nodes.filter((n: any) => n.flagged);
     assert.ok(flaggedNodes.length >= 4);
   });
+
+  it('6. POST /red/run validates DTO and supports legacy scenario alias', async () => {
+    await api('/demo/reset', 'POST');
+
+    const invalidRes = await fetch(`${baseUrl}/red/run`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ variant: 'INVALID', shield: true }),
+    });
+    assert.equal(invalidRes.status, 400);
+
+    const legacyAlias = await api('/red/run', 'POST', {
+      scenario: 'BASE',
+      shield: false,
+      stepDelayMs: 0,
+    });
+    assert.equal(legacyAlias.scenario, 'BASE');
+    assert.equal(legacyAlias.variant, 'BASE');
+    assert.equal(legacyAlias.completedCashouts, 5);
+    assert.equal(legacyAlias.missedAmount, 1300);
+
+    // Rejouer sans reset : les numéros de téléphone doivent rester uniques.
+    const legacyB = await api('/red/run', 'POST', {
+      scenario: 'B',
+      shield: false,
+      stepDelayMs: 0,
+    });
+    assert.equal(legacyB.scenario, 'B');
+    assert.equal(legacyB.completedCashouts, 5);
+    assert.equal(legacyB.missedAmount, 1250);
+  });
 });

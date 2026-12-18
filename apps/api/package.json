@@ -19,12 +19,15 @@
     "@nestjs/platform-express": "^10.4.15",
     "@prisma/client": "^5.22.0",
     "dotenv": "^16.4.7",
+    "pdf-parse": "^2.4.5",
+    "pdfkit": "^0.15.2",
     "reflect-metadata": "^0.2.2",
     "rxjs": "^7.8.1"
   },
   "devDependencies": {
     "@types/express": "^5.0.0",
     "@types/node": "^22.10.2",
+    "@types/pdfkit": "^0.17.7",
     "prisma": "^5.22.0",
     "tsx": "^4.19.2",
     "typescript": "^5.7.2"

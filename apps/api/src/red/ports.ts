@@ -1,4 +1,4 @@
-import type { MkEvent } from '../../../../packages/shared/events.ts';
+import type { MkEvent } from '@mokengeli/shared';
 
 export type RedVariant = 'BASE' | 'EVASION';
 
@@ -38,8 +38,9 @@ export interface TxOutcome {
 }
 
 /**
- * Contrat d'accès aux services IllicoModule et TelcoModule.
- * Peut être implémenté par un adaptateur NestJS direct ou un client HTTP.
+ * Contrat d'accès aux services IllicoModule / Risk / Events / Blue.
+ * Implémenté en production par l'adaptateur NestJS direct (`backend-adapter.ts`)
+ * et en tests autonomes par `MockIllicoApi`.
  */
 export interface IllicoApi {
   simSwap(phone: string, ctx: RedCallContext): Promise<void>;
@@ -101,7 +102,8 @@ export interface IllicoApi {
   ): Promise<TxOutcome>;
   transfer(
     input: {
-      fromCustomerId: string;
+      fromCustomerId?: string;
+      from?: string;
       toPhone: string;
       amount: number;
       deviceId?: string;
@@ -117,8 +119,13 @@ export interface IllicoApi {
     ctx: RedCallContext,
   ): Promise<TxOutcome>;
   cashout(
-    input: { agentCode: string; customerId: string; amount: number },
-    ctx: RedCallContext,
+    input:
+      | { agentCode: string; customerId: string; amount: number }
+      | string,
+    inputOrCtx?:
+      | { customerId: string; amount: number }
+      | RedCallContext,
+    maybeCtx?: RedCallContext,
   ): Promise<TxOutcome>;
   getVictimId(phone: string): Promise<string>;
   getCustomerBalance(customerId: string): Promise<number>;
@@ -152,12 +159,16 @@ export interface PassedFraudTx {
 
 export interface ProposedRule {
   id?: string;
-  label: string;
-  metric: string;
-  op: '>=' | '>' | '<=' | '<' | '==';
-  value: number;
-  when: string[];
-  weight: number;
+  label?: string;
+  metric?: string;
+  op?: '>=' | '>' | '<=' | '<' | '==' | '!=';
+  value?: number;
+  when?: unknown[];
+  weight?: number;
+  definition?: Record<string, any>;
+  source?: string;
+  active?: boolean;
+  backtest?: Record<string, any>;
 }
 
 export interface FraudLearningPort {
