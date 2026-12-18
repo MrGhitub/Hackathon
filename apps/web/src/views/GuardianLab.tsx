@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react';
 import { api, type Alert, type Notification, type ProfileRow, type Reputation, type TransferResult } from '../api';
 import { IllicoPhone } from '../components/IllicoPhone';
-import { SevBadge, fmt$, time } from '../components/Severity';
+import { SevBadge, fmt$ } from '../components/Severity';
 
 const RESULT: Record<TransferResult['status'], { label: string; cls: string; text: string }> = {
   COMPLETED: { label: 'Transfert effectué', cls: 'bg-ok/15 text-ok', text: 'Aucun signal : l’argent est parti.' },
@@ -111,7 +111,7 @@ export function GuardianLab({ cooling, shield, notes, alerts, tick, onCooling, o
           <h4 className="mb-1 mt-3 text-[11px] font-black uppercase tracking-wider text-dim">Alertes appareil</h4>
           {!deviceAlerts.length && <p className="text-sm text-dim">Aucune pour l’instant.</p>}
           <ul className="space-y-1">{deviceAlerts.map((a) => (
-            <li key={a.id} className="flex items-center gap-2 rounded bg-panel2 px-2.5 py-1.5 text-sm"><SevBadge level={a.severity} /><span className="font-mono text-[11px] text-dim">{time(a.createdAt)}</span><span className="min-w-0 flex-1 truncate">{a.explanation}</span></li>
+            <li key={a.id} className="flex items-center gap-2 rounded bg-panel2 px-2.5 py-1.5 text-sm"><SevBadge level={a.severity} /><span className="font-mono text-[11px] text-dim">{new Date(a.createdAt).toLocaleString("fr-FR", { day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit" })}</span><span className="min-w-0 flex-1 truncate">{a.explanation}</span></li>
           ))}</ul>
         </section>
       </div>

@@ -166,7 +166,7 @@ export function XdrIncidents({ alerts, playbooks, events, graph, notes, tick, ru
                 <p className="mt-2 text-[17px]">« {alertTitle(a)} » {a.reasons.length > 1 ? `avec ${a.reasons.length - 1} autre(s) signal(aux)` : ''} détecté par {[src.rules && 'les règles MOKENGELI', src.playbooks && `${src.playbooks} playbook(s)`, src.guardian && 'Guardian'].filter(Boolean).join(', ') || 'l’IA Bleue'}{a.cluster.length > 1 ? `, impliquant ${a.cluster.length} comptes` : ''}</p>
                 <div className="mt-4 flex flex-wrap items-center gap-10">
                   <div className="flex items-center gap-3">
-                    <span className="grid h-14 w-14 place-items-center rounded-full border-[3px] text-center leading-none" style={{ borderColor: sv.hex }}><span className="text-xl">{a.reasons.length}<br /><span className="text-[9px] text-mute">Signaux</span></span></span>
+                    <span className="grid h-16 w-16 place-items-center rounded-full border-[3px] text-center leading-none" style={{ borderColor: sv.hex }}><span><span className="text-xl">{a.reasons.length}</span><br /><span className="text-[9px] text-mute">Signaux</span></span></span>
                     <span className="text-mute">Sources : <span className="text-link">{src.rules ? '⚑ ' : ''}{src.playbooks ? '⛨ ' : ''}{src.guardian ? '◉' : ''}</span></span>
                   </div>
                   <Stat icon="📱" n={a.cluster.length || 1} label={a.cluster.length > 1 ? 'Comptes' : 'Compte'} />
@@ -212,10 +212,10 @@ export function XdrIncidents({ alerts, playbooks, events, graph, notes, tick, ru
                     </Card>
                     <Card title="Sources">
                       <p className="text-sm text-mute">Total <b className="text-ink">{[src.rules, src.playbooks, src.guardian].filter(Boolean).length}</b></p>
-                      <div className="mt-3 grid grid-cols-3 text-center text-link">
-                        <div><div>⚑</div><div className="text-sm">Règles</div><div>{src.rules}</div></div>
-                        <div><div>⛨</div><div className="text-sm">Politique</div><div>{src.playbooks}</div></div>
-                        <div><div>◉</div><div className="text-sm">Guardian</div><div>{src.guardian}</div></div>
+                      <div className="mt-3 grid grid-cols-3 gap-1 text-center text-[12px] text-link">
+                        <div><div>⚑</div><div>Règles</div><div>{src.rules}</div></div>
+                        <div><div>⛨</div><div>Politique</div><div>{src.playbooks}</div></div>
+                        <div><div>◉</div><div>Guardian</div><div>{src.guardian}</div></div>
                       </div>
                       <ul className="mt-4 space-y-1 text-[12px] text-mute">
                         {a.reasons.slice(0, 6).map((r) => <li key={r.ruleId}><b className="text-ink">{r.ruleId}</b> {r.label}</li>)}

@@ -12,8 +12,8 @@ import { useStream } from './hooks/useStream';
 
 type View = 'surveillance' | 'alertes' | 'politique' | 'profils' | 'guardian' | 'journal';
 const VIEWS: { id: View; label: string }[] = [
-  { id: 'surveillance', label: 'Incidents' }, { id: 'alertes', label: 'Alertes ingénieurs' }, { id: 'politique', label: 'Politique & playbooks' },
-  { id: 'profils', label: 'Scores et profils' }, { id: 'guardian', label: 'Labo Guardian' }, { id: 'journal', label: 'Journal des actions' },
+  { id: 'surveillance', label: 'Incidents' }, { id: 'alertes', label: 'Alertes' }, { id: 'politique', label: 'Politique' },
+  { id: 'profils', label: 'Scores' }, { id: 'guardian', label: 'Labo Guardian' }, { id: 'journal', label: 'Journal' },
 ];
 const viewFromHash = (): View => (VIEWS.find((v) => `#${v.id}` === window.location.hash)?.id ?? 'surveillance');
 
@@ -64,13 +64,13 @@ export default function App({ user, onLogout }: { user: User; onLogout: () => vo
       <header className="flex h-[52px] items-stretch border-b border-black bg-[#24272C] shadow-[0_2px_0_#D93A3A]">
         <div className="flex items-center gap-2.5 px-5">
           <svg width="22" height="25" viewBox="0 0 30 34" aria-hidden><path d="M15 1 28 6v10c0 8-5.6 14.4-13 17C7.6 30.4 2 24 2 16V6z" fill="#2F7BF5" /><path d="m9 17 4 4 8-9" stroke="#fff" strokeWidth="3" fill="none" strokeLinecap="round" strokeLinejoin="round" /></svg>
-          <div className="leading-none"><div className="text-[17px] font-black tracking-[0.2em]">MOKENGELI <span className="font-light text-mute">XDR</span></div><div className="mt-0.5 text-[8px] font-bold tracking-[0.2em] text-dim">ANTI-FRAUDE MOBILE MONEY</div></div>
-          <span className="ml-2 rounded bg-hi px-1.5 py-0.5 text-[10px] font-black tracking-widest text-white">SIMULATION</span>
-          {metrics?.database && <span title={`Base ${metrics.database.engine}`} className={`rounded border px-1.5 py-0.5 text-[10px] font-black ${metrics.database.label === 'TEST' ? 'border-med/60 text-med' : 'border-ok/60 text-ok'}`}>BASE {metrics.database.label}</span>}
+          <div className="leading-none"><div className="whitespace-nowrap text-[16px] font-black tracking-[0.15em]">MOKENGELI <span className="font-light text-mute">XDR</span></div><div className="mt-0.5 whitespace-nowrap text-[8px] font-bold tracking-[0.15em] text-dim">ANTI-FRAUDE MOBILE MONEY</div></div>
+          <span className="ml-2 whitespace-nowrap rounded bg-hi px-1.5 py-0.5 text-[10px] font-black tracking-widest text-white">SIMULATION</span>
+          {metrics?.database && <span title={`Base ${metrics.database.engine}`} className={`whitespace-nowrap rounded border px-1.5 py-0.5 text-[10px] font-black ${metrics.database.label === 'TEST' ? 'border-med/60 text-med' : 'border-ok/60 text-ok'}`}>BASE {metrics.database.label}</span>}
         </div>
         <nav className="ml-4 flex items-stretch">
           {VIEWS.map((v) => (
-            <button key={v.id} onClick={() => go(v.id)} className={`flex items-center px-4 text-[14px] ${view === v.id ? 'bg-[#3A4049] font-bold text-white' : 'text-[#C9CDD2] hover:bg-[#2E3137]'}`}>
+            <button key={v.id} onClick={() => go(v.id)} className={`flex items-center whitespace-nowrap px-3 text-[13.5px] ${view === v.id ? 'bg-[#3A4049] font-bold text-white' : 'text-[#C9CDD2] hover:bg-[#2E3137]'}`}>
               {v.label}
               {v.id === 'alertes' && openCount > 0 && <span className={`ml-1.5 rounded-full px-1.5 text-[11px] font-black ${escalated ? 'bg-hi text-white' : 'bg-panel2 text-mute'}`}>{openCount}</span>}
               {v.id === 'politique' && proposedPb > 0 && <span className="ml-1.5 rounded-full bg-med px-1.5 text-[11px] font-black text-black">{proposedPb}</span>}
@@ -79,15 +79,15 @@ export default function App({ user, onLogout }: { user: User; onLogout: () => vo
           ))}
         </nav>
         <div className="ml-auto flex items-center gap-2 px-3">
-          <button onClick={() => act(() => api.shield(!metrics?.shield))} className={`rounded-full border px-3 py-1 text-xs font-bold ${metrics?.shield ? 'border-ok/60 bg-ok/15 text-ok' : 'border-line text-mute'}`}>● Bouclier {metrics?.shield ? 'ON' : 'OFF'}</button>
+          <button onClick={() => act(() => api.shield(!metrics?.shield))} className={`whitespace-nowrap rounded-full border px-3 py-1 text-xs font-bold ${metrics?.shield ? 'border-ok/60 bg-ok/15 text-ok' : 'border-line text-mute'}`}>● Bouclier {metrics?.shield ? 'ON' : 'OFF'}</button>
           <button onClick={() => act(() => api.llm(!metrics?.llm.enabled))} title={metrics && !metrics.llm.configured ? 'Aucune clé LLM : fallbacks déterministes' : metrics?.llm.model}
-            className={`rounded-full border px-3 py-1 text-xs font-bold ${metrics?.llm.enabled ? 'border-ok/60 bg-ok/15 text-ok' : 'border-line text-mute'}`}>● IA {metrics?.llm.enabled ? 'ON' : 'OFF'}</button>
+            className={`whitespace-nowrap rounded-full border px-3 py-1 text-xs font-bold ${metrics?.llm.enabled ? 'border-ok/60 bg-ok/15 text-ok' : 'border-line text-mute'}`}>● IA {metrics?.llm.enabled ? 'ON' : 'OFF'}</button>
           {!online && <span className="rounded bg-med/20 px-2 py-1 text-xs font-bold text-med">API hors ligne</span>}
         </div>
         <button onClick={() => go('alertes')} title="Alertes niveau 3" className="relative grid w-[52px] place-items-center border-l border-black text-lg hover:bg-[#2E3137]">🔔
           {escalated > 0 && <span className="absolute right-2 top-2 rounded-full bg-hi px-1 text-[10px] font-black text-white">{escalated}</span>}</button>
         <div className="flex flex-col justify-center border-l border-black px-4 leading-tight">
-          <span className="text-[13px] font-bold">{user.name}</span>
+          <span className="whitespace-nowrap text-[13px] font-bold">{user.name}</span>
           <button onClick={onLogout} className="text-left text-[11px] text-mute hover:text-ink">Se déconnecter</button>
         </div>
       </header>

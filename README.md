@@ -49,6 +49,11 @@ Le dashboard a 5 vues : **Surveillance**, **Alertes ingénieurs**, **Politique &
 
 Le délai du niveau 2 se règle dans `apps/api/src/demo.config.ts` (`level2DelaySec`) ou avec la variable `LEVEL2_DELAY_SEC`.
 
+## Console XDR (onglet « Incidents »)
+Liste d’incidents à gauche (score, gravité H/M/L, statut, responsable), enquête à droite : étapes de la fraude, chronologie, signaux, sources, comptes, agents, graphe du réseau, artefacts et exécutions. Le téléphone de démonstration à droite remplace les deux anciens : choisissez qui le tient (client ou agent de terrain), puis Accueil, Envoyer ou Messages.
+
+La base de test contient un historique fictif (40 clients de plus, 8 agents, 5 incidents passés). Pour le retrouver après un essai : bouton « Remettre à zéro ». Pour une base minimale : `SEED_HISTORY=false` dans `apps/api/.env`.
+
 ## Les six protections (onglet « Labo Guardian »)
 1. Bouclier ON. Onglet **Labo Guardian** : expéditeur, bénéficiaire, 250 $, case « sort d’un appel » cochée, **Envoyer** : le téléphone à droite affiche « Est-ce une arnaque ? ». Répondez.
 2. Activez **Délai de sécurité**, décochez l’appel, renvoyez 250 $ : transfert plafonné, 100 $ maximum vers un nouveau bénéficiaire.

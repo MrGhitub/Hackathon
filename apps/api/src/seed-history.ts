@@ -67,7 +67,7 @@ export async function seedHistory(prisma: PrismaClient) {
     await prisma.transaction.create({ data: { type: 'TRANSFER', customerId: v.id, toCustomerId: m.id, amount: 250, status: 'COMPLETED', isFraud: true, createdAt: new Date(t1.getTime() - 40 * 60e3) } });
     await prisma.transaction.create({ data: { type: 'CASHOUT', customerId: m.id, agentCode: 'AG-005', amount: 240, status: i < 3 ? 'HELD' : 'COMPLETED', isFraud: true, createdAt: new Date(t1.getTime() - (10 - i) * 60e3) } });
   }
-  const a1 = await prisma.alert.create({ data: { entityType: 'CLUSTER', entityId: 'hist-net-1', clusterIds: JSON.stringify(mules.map((m) => m.id)), score: 85, severity: 3, escalated: true,
+  const a1 = await prisma.alert.create({ data: { entityType: 'TRANSACTION', entityId: 'hist-net-1', clusterIds: JSON.stringify(mules.map((m) => m.id)), score: 85, severity: 3, escalated: true,
     status: 'RESOLVED', playbooks: JSON.stringify(['PB-01']), createdAt: t1,
     reasons: JSON.stringify([reason('M3', 'Compte de moins de 7 jours', 10), reason('M4', 'Compte « de passage »', 25), reason('M5', 'Au moins 3 expéditeurs différents en 24 h', 15), reason('M7', 'Groupe lié de 4 comptes', 30), reason('M6', '(Agent) 3 comptes neufs retirent chez AG-005 en 60 min', 40)]),
     explanation: '4 comptes ouverts le même jour sur un seul téléphone ont reçu l’argent de 3 victimes, puis l’ont retiré en moins d’une heure chez AG-005. Réseau gelé après validation d’un ingénieur ; 720 $ retenus, 240 $ sortis.' } });
