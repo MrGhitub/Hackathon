@@ -1,21 +1,17 @@
-import { parseRunRedDto } from './red.controller.dto.ts';
-import type { RedRunResult, RedService } from './red.service.ts';
+import { Body, Controller, Post } from '@nestjs/common';
+import { ScenarioVariant } from '@mokengeli/shared';
+import { RedService } from './red.service';
 
-/**
- * Adaptateur contrôleur léger pour l'endpoint figé POST /red/run.
- * Sans dépendance externe : peut être décoré dans NestJS avec
- * `@Controller('red')` + `@Post('run')` en injectant RedService.
- */
+@Controller('red')
 export class RedController {
-  public static readonly route = 'POST /red/run';
-  private readonly redService: RedService;
+  constructor(private readonly red: RedService) {}
 
-  constructor(redService: RedService) {
-    this.redService = redService;
-  }
-
-  async run(body: unknown): Promise<RedRunResult> {
-    const dto = parseRunRedDto(body);
-    return this.redService.run(dto);
+  @Post('run')
+  run(@Body() body: { variant: ScenarioVariant; shield: boolean; stepDelayMs?: number }) {
+    return this.red.runScenario({
+      variant: body.variant ?? 'BASE',
+      shield: !!body.shield,
+      stepDelayMs: body.stepDelayMs,
+    });
   }
 }

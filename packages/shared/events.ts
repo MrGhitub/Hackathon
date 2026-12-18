@@ -1,15 +1,9 @@
 export type Actor = 'RED' | 'SYSTEM' | 'BLUE' | 'GUARDIAN' | 'HUMAN';
 
 export type EventType =
-  | 'SIM_SWAPPED'
-  | 'OTP_REQUESTED'
-  | 'OTP_VERIFIED'
-  | 'NEW_DEVICE_LOGIN'
   | 'ACCOUNT_CREATED'
   | 'DEVICE_REBOUND'
   | 'TRANSFER_REQUESTED'
-  | 'CARD_CREATED'
-  | 'CARD_SPEND_REQUESTED'
   | 'CASHOUT_REQUESTED'
   | 'RISK_EVALUATED'
   | 'TX_COMPLETED'
@@ -36,15 +30,21 @@ export interface MkEvent {
   id: string;
   type: EventType;
   actor: Actor;
-  scenarioRunId?: string;
   summary: string;
-  payload: Record<string, unknown>;
+  payload: Record<string, any>;
+  scenarioRunId?: string;
   createdAt: string;
 }
 
+export interface RiskReason {
+  ruleId: string;
+  label: string;
+  weight: number;
+}
+
 export interface RiskResult {
-  score: number; // 0-100
-  reasons: { ruleId: string; label: string; weight: number }[];
+  score: number;
+  reasons: RiskReason[];
   decision: 'ALLOW' | 'VERIFY' | 'HOLD';
 }
 
@@ -53,6 +53,9 @@ export interface GraphNode {
   kind: 'VICTIM' | 'MULE' | 'LENT' | 'CUSTOMER' | 'DEVICE' | 'AGENT';
   label: string;
   flagged: boolean;
+  status?: string;
+  phone?: string;
+  balance?: number;
 }
 
 export interface GraphEdge {
@@ -61,4 +64,5 @@ export interface GraphEdge {
   target: string;
   kind: 'TRANSFER' | 'USES_DEVICE' | 'CASHOUT';
   amount?: number;
+  status?: string;
 }

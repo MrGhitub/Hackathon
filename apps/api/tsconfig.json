@@ -17,5 +17,17 @@
     "esModuleInterop": true
   },
   "include": ["src/**/*", "prisma/**/*"],
-  "exclude": ["node_modules", "dist", "test"]
+  "exclude": [
+    "node_modules",
+    "dist",
+    "test",
+    "src/red/__tests__",
+    "src/red/mocks",
+    "src/red/dashboard.ts",
+    "src/red/demo.ts",
+    "src/red/ports.ts",
+    "src/red/run-context.ts",
+    "src/red/variant-generator.ts",
+    "src/red/red.controller.dto.ts"
+  ]
 }

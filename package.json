@@ -1,9 +1,19 @@
 {
-  "name": "mokengeli-red-agent",
-  "version": "0.1.0",
+  "name": "mokengeli",
+  "version": "1.0.0",
   "private": true,
-  "type": "module",
+  "workspaces": [
+    "apps/api",
+    "packages/shared"
+  ],
   "scripts": {
+    "build:shared": "npm --workspace=@mokengeli/shared run build",
+    "build:api": "npm --workspace=@mokengeli/api run build",
+    "dev:api": "npm --workspace=@mokengeli/api run start:dev",
+    "prisma:generate": "npm --workspace=@mokengeli/api run prisma:generate",
+    "prisma:push": "npm --workspace=@mokengeli/api run prisma:push",
+    "prisma:seed": "npm --workspace=@mokengeli/api run prisma:seed",
+    "test:api": "npm --workspace=@mokengeli/api run test",
     "test": "node --test apps/api/src/red/__tests__/red.test.ts",
     "demo": "node apps/api/src/red/demo.ts",
     "dashboard": "node apps/api/src/red/dashboard.ts"
