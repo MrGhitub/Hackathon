@@ -3,6 +3,8 @@
 
 > **SIMULATION** : données fictives, prototype du hackathon Rawbank–UPC. Ce n'est pas l'application illicocash.
 
+Liste complète des fonctionnalités, attaques et défenses (pour la présentation) : [`docs/FONCTIONNALITES.md`](docs/FONCTIONNALITES.md).
+
 Le backend est **celui de `main`** (`apps/api`, NestJS 10, Prisma 5, port 3001), inchangé dans son fonctionnement.
 Le module `apps/api/src/bleu-vert/` s'y ajoute **sans modifier ses services** : il écoute le flux d'événements
 (`EventsService`) et ajoute ses propres routes sous `/bv/*`.

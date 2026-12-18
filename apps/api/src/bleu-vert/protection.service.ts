@@ -105,6 +105,7 @@ export class ProtectionService implements OnModuleInit, OnModuleDestroy {
       const tx = await this.prisma.transaction.create({ data: { type: 'TRANSFER', customerId: from.id, toCustomerId: to.id, toPhone: to.phone, amount, status: 'BLOCKED',
         isFraud: !!ctx.isFraud, scenarioRunId: ctx.runId, resolvedAt: new Date() } });
       await this.coolingNotice(from.id, to, amount, guard.allowed);
+      await this.incident('CAP', from, to, amount, `Plafond 24 h : ${from.name} ne peut pas envoyer ${money(amount)} à ${to.name}, nouveau bénéficiaire (reste ${money(guard.allowed)})`);
       await emit(this.events, { type: 'TRANSFER_CAPPED', actor: 'GUARDIAN', scenarioRunId: ctx.runId,
         summary: `Délai de sécurité : ${from.name} ne peut pas envoyer ${money(amount)} à un nouveau bénéficiaire (reste ${money(guard.allowed)} sur 24 h)`,
         payload: { txId: tx.id, allowed: guard.allowed, from: from.id, to: to.id, amount } });
@@ -114,6 +115,9 @@ export class ProtectionService implements OnModuleInit, OnModuleDestroy {
       const tx = await this.prisma.transaction.create({ data: { type: 'TRANSFER', customerId: from.id, toCustomerId: to.id, toPhone: to.phone, amount, status: 'PENDING',
         isFraud: !!ctx.isFraud, scenarioRunId: ctx.runId } });
       const n = await this.scamCheck(from.id, tx.id, to, amount, guard.reputation, guard.reason === 'CALL' ? dto.callEndedMinutesAgo ?? 0 : null, ctx.runId);
+      await this.incident(guard.reason, from, to, amount, guard.reason === 'CALL'
+        ? `${from.name} veut envoyer ${money(amount)} à ${to.name} juste après un appel : « Est-ce une arnaque ? » envoyé`
+        : `${from.name} veut envoyer ${money(amount)} à ${to.name}, bénéficiaire signalé (réputation ${guard.reputation.score}/100) : « Est-ce une arnaque ? » envoyé`, guard.reputation);
       return { status: 'CONFIRM_REQUIRED', txId: tx.id, notificationId: n.id, reputation: guard.reputation };
     }
     // aucune protection déclenchée : le transfert est celui du backend de l'équipe (BLOCKED si un compte est gelé)
@@ -150,6 +154,39 @@ export class ProtectionService implements OnModuleInit, OnModuleDestroy {
       if (sent24 + amount > DEMO.newPayeeCapUsd) return { kind: 'CAP', allowed: Math.max(0, DEMO.newPayeeCapUsd - sent24) };
     }
     return null;
+  }
+
+  /** Un contrôle du Gardien devient un incident visible dans la console : un par bénéficiaire (arnaque, mule signalée) ou par expéditeur (plafond). */
+  private async incident(kind: 'CALL' | 'REPUTATION' | 'CAP', from: { id: string; name: string }, to: { id: string; name: string }, amount: number, line: string,
+    reputation?: { score: number }) {
+    const key = kind === 'CAP' ? from.id : to.id;
+    const ruleId = kind === 'CALL' ? 'GARDIEN_APPEL' : kind === 'REPUTATION' ? 'GARDIEN_REPUTATION' : 'GARDIEN_PLAFOND';
+    const label = kind === 'CALL' ? 'Envoi important vers un inconnu juste après un appel' : kind === 'REPUTATION' ? 'Bénéficiaire à la réputation de mule probable'
+      : 'Plafond 24 h vers les nouveaux bénéficiaires dépassé';
+    const ids = [to.id, from.id];
+    const open = await this.prisma.alert.findFirst({ where: { entityType: 'GUARDIAN', entityId: key, status: 'OPEN' } });
+    let alertId: string;
+    if (open) {
+      const cl = new Set([...(JSON.parse(open.clusterIds || '[]') as string[]), ...ids]);
+      const reasons = JSON.parse(open.reasons || '[]') as any[];
+      if (!reasons.some((r) => r.ruleId === ruleId)) reasons.push({ ruleId, label, weight: 0 });
+      await this.prisma.alert.update({ where: { id: open.id }, data: { clusterIds: JSON.stringify([...cl]), reasons: JSON.stringify(reasons), score: Math.max(open.score, reputation?.score ?? 0) } });
+      alertId = open.id;
+    } else {
+      const title = kind === 'CAP' ? `Compte de ${from.name} : envois vers de nouveaux bénéficiaires plafonnés` : `Arnaque probable vers ${to.name}`;
+      const a = await this.alerts.raise('GUARDIAN', key, { score: reputation?.score ?? 0, reasons: [{ ruleId, label, weight: 0 }] }, ids, `Gardien : ${title}`, 1);
+      await this.alerts.setExplanation(a.id, kind === 'CAP'
+        ? `Le Gardien limite à ${money(DEMO.newPayeeCapUsd)} sur 24 h l'argent envoyé à des bénéficiaires jamais payés avant. ${from.name} a essayé de dépasser ce plafond : typique d'un compte volé qu'on vide vers des mules.`
+        : `Le Gardien a suspendu l'envoi et demandé à la victime « Est-ce une arnaque ? ». Rien ne part tant qu'elle ne confirme pas. ${kind === 'REPUTATION' ? `${to.name} a déjà reçu de l'argent de plusieurs inconnus aujourd'hui.` : 'Un faux agent au téléphone presse souvent la victime d’envoyer tout de suite.'}`);
+      alertId = a.id;
+    }
+    await this.actions.note(alertId, kind === 'CAP' ? 'cooling_cap' : 'scam_check', { from: from.id, to: to.id, amount }, line);
+  }
+
+  private async answerNote(recipientId: string | null, line: string) {
+    if (!recipientId) return;
+    const a = await this.prisma.alert.findFirst({ where: { entityType: 'GUARDIAN', entityId: recipientId }, orderBy: { createdAt: 'desc' } });
+    if (a) await this.actions.note(a.id, 'scam_answer', {}, line);
   }
 
   /** Plafond 24 h seul (après une confirmation « je connais cette personne »). */
@@ -199,6 +236,7 @@ export class ProtectionService implements OnModuleInit, OnModuleDestroy {
     if (answer === 'CANCEL_SCAM') {
       await this.prisma.transaction.update({ where: { id: tx.id }, data: { status: 'BLOCKED', resolvedAt: new Date() } });
       await this.notify({ targetId: tx.customerId, category: 'PREVENTION', message: TEMPLATES.scamCancelled }, `${from?.name} a annulé l'envoi : ${money(tx.amount)} protégés`);
+      await this.answerNote(tx.toCustomerId, `${from?.name} annule l'envoi : ${money(tx.amount)} protégés`);
       await emit(this.events, { type: 'CUSTOMER_RESPONDED', actor: 'HUMAN', summary: `${from?.name} annule : arnaque évitée (${money(tx.amount)})`, payload: { txId: tx.id, answer, saved: tx.amount } });
       return { ok: true, status: 'CANCELLED', saved: tx.amount };
     }
@@ -211,6 +249,7 @@ export class ProtectionService implements OnModuleInit, OnModuleDestroy {
     }
     await this.prisma.transaction.delete({ where: { id: tx.id } });
     if (!from || !to || from.balance < tx.amount) return { ok: true, status: 'BLOCKED' };
+    await this.answerNote(to.id, `${from.name} confirme malgré l'avertissement : ${money(tx.amount)} envoyés à ${to.name}`);
     const done = await this.illico.transfer({ fromCustomerId: from.id, toPhone: to.phone, amount: tx.amount }, { isFraud: tx.isFraud, runId: tx.scenarioRunId ?? undefined });
     await emit(this.events, { type: 'CUSTOMER_RESPONDED', actor: 'HUMAN', summary: `${from.name} confirme l'envoi de ${money(tx.amount)} à ${to.name}`, payload: { txId: done.id, answer } });
     return { ok: true, status: done.status };

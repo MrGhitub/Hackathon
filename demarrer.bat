@@ -7,9 +7,9 @@ where node >nul 2>nul || (echo Node.js est introuvable. Installez Node 20 ou plu
 
 rem Backend = celui de l'equipe (main, port 3001) + module Bleu/Vert. Interface = apps/web (port 5173).
 echo [1/4] Dependances...
-if exist node_modules\.mokengeli-v3 (echo Dependances deja a jour.) else (
+if exist node_modules\.mokengeli-v4 (echo Dependances deja a jour.) else (
   call npm install --no-audit --no-fund || (echo Echec de npm install : verifiez la connexion puis relancez demarrer.bat. & pause & exit /b 1)
-  echo ok> node_modules\.mokengeli-v3
+  echo ok> node_modules\.mokengeli-v4
 )
 
 rem Fichier .env : l'ancien (port 3000) est mis de cote, le nouveau pointe sur le port 3001.

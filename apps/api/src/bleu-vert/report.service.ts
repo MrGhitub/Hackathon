@@ -1,6 +1,7 @@
 // Rapport d'incident pour la conformité : rédigé automatiquement à partir des données (chronologie, preuves, actions).
 // Le LLM, s'il est disponible, écrit seulement le résumé ; tout le reste vient de la base.
-import { Controller, Get, Injectable, Param } from '@nestjs/common';
+import { Controller, Get, Header, Injectable, Param, Res, StreamableFile } from '@nestjs/common';
+import { markdownToPdf } from './report-pdf';
 import { ACTION_LABELS } from './contract';
 import { PrismaService } from '../prisma/prisma.service';
 import { EventsService } from '../events/events.service';
@@ -57,13 +58,14 @@ export class ReportService {
     }
 
     const L: string[] = [];
-    L.push(`# Rapport d'incident MOKENGELI — ${a.entityType === 'DEVICE' ? 'appareil suspect' : a.entityType === 'AGENT' ? `agent ${a.entityId}` : ids.length > 1 ? `réseau de ${ids.length} comptes` : 'opération inhabituelle'}`);
+    L.push(`# Rapport d'incident MOKENGELI — ${a.entityType === 'DEVICE' ? 'appareil suspect' : a.entityType === 'AGENT' ? `agent ${a.entityId}` : a.entityType === 'GUARDIAN' ? 'protection du client (Gardien)' : ids.length > 1 ? `réseau de ${ids.length} comptes` : 'opération inhabituelle'}`);
     L.push('', '> **SIMULATION** — données fictives, prototype hackathon Rawbank–UPC. Document généré automatiquement ; à relire avant tout usage.', '');
     L.push(`| | |`, `|---|---|`, `| Référence | ${a.id} |`, `| Ouverte le | ${d(a.createdAt)} |`, `| Statut | ${a.status === 'OPEN' ? 'ouverte' : 'traitée'} |`,
       `| Gravité | niveau ${a.severity}${a.escalated ? ' (relayée aux ingénieurs)' : ''} |`, `| Score du déclencheur | ${a.score}/100 |`, `| Rédigé le | ${d(new Date())} (résumé : ${mode === 'IA' ? 'IA' : 'gabarit'}) |`, '');
     L.push('## 1. Résumé', '', summary, '');
     L.push('## 2. Montants', '', `- Reçu des victimes : **${money(inflow.reduce((s, t) => s + t.amount, 0))}** (${victims.length} victime(s))`,
-      `- Retraits arrêtés : **${money(stopped)}**`, `- Retraits sortis en cash après l'alerte : **${money(passed)}**`, '');
+      `- Retraits arrêtés : **${money(stopped)}**`, `- Retraits sortis en cash après l'alerte : **${money(passed)}**`,
+      `- Transferts arrêtés par le Gardien (bloqués, plafonnés ou annulés) : **${money(txs.filter((t) => t.type === 'TRANSFER' && ['BLOCKED', 'CANCELLED', 'CAPPED', 'REJECTED'].includes(t.status)).reduce((s, t) => s + t.amount, 0))}**`, '');
     L.push('## 3. Comptes concernés', '', '| Compte | Âge | Statut | Téléphone(s) | Signaux |', '|---|---|---|---|---|');
     for (const c of customers) {
       const age = Math.round(snap.ageH(c.id, new Date()) / 24);
@@ -105,4 +107,11 @@ export class ReportService {
 export class ReportController {
   constructor(private reports: ReportService) {}
   @Get(':id/report') report(@Param('id') id: string) { return this.reports.build(id); }
+  @Get(':id/report.pdf') @Header('Content-Type', 'application/pdf')
+  async pdf(@Param('id') id: string, @Res({ passthrough: true }) res: { setHeader(k: string, v: string): void }) {
+    const r = await this.reports.build(id);
+    const buf = await markdownToPdf(r.markdown, r.filename);
+    res.setHeader('Content-Disposition', `attachment; filename="${r.filename.replace(/\.md$/, '.pdf')}"`);
+    return new StreamableFile(buf);
+  }
 }

@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useState } from 'react';
+import type { MkEvent } from '@mokengeli/shared';
 import { api, type Notification, type Profile, type ProfileRow, type TransferResult } from '../api';
 
 /** Un seul téléphone de démonstration : on choisit qui le tient (client ou agent de terrain), et l'application fictive
@@ -10,14 +11,36 @@ const STATUS_TXT: Record<TransferResult['status'], string> = {
   CAPPED: 'Nouveau bénéficiaire : envoi plafonné pendant 24 h.', CONFIRM_REQUIRED: 'Confirmation demandée : voir Messages.',
 };
 const money = (n: number) => `${Math.round(n).toLocaleString('fr-FR')} $`;
+// opérations visibles en direct sur le téléphone pendant une attaque
+const LIVE: Record<string, { icon: string; label: string; cls: string }> = {
+  ACCOUNT_CREATED: { icon: '＋', label: 'Ouverture de compte', cls: 'bg-neutral-100 text-neutral-700' },
+  DEVICE_REBOUND: { icon: '⇄', label: 'Compte lié à un autre téléphone', cls: 'bg-amber-100 text-amber-800' },
+  CASHIN_DONE: { icon: '↓', label: 'Dépôt', cls: 'bg-green-100 text-green-700' },
+  TRANSFER_REQUESTED: { icon: '↗', label: 'Transfert', cls: 'bg-blue-100 text-blue-700' },
+  CASHOUT_REQUESTED: { icon: '💵', label: 'Retrait chez un agent', cls: 'bg-violet-100 text-violet-700' },
+  TX_COMPLETED: { icon: '✓', label: 'Opération payée', cls: 'bg-red-100 text-red-700' },
+  TX_HELD: { icon: '⏸', label: 'Opération retenue', cls: 'bg-amber-100 text-amber-800' },
+  TX_BLOCKED: { icon: '⛔', label: 'Opération bloquée', cls: 'bg-green-100 text-green-800' },
+  TRANSFER_CAPPED: { icon: '⛔', label: 'Plafond 24 h', cls: 'bg-green-100 text-green-800' },
+  SCAM_CHECK_SENT: { icon: '❓', label: '« Est-ce une arnaque ? »', cls: 'bg-amber-100 text-amber-800' },
+  CUSTOMER_RESPONDED: { icon: '💬', label: 'Réponse du client', cls: 'bg-blue-100 text-blue-700' },
+  DEVICE_FLAGGED: { icon: '📵', label: 'Appareil suspect', cls: 'bg-red-100 text-red-700' },
+  CLUSTER_FROZEN: { icon: '❄', label: 'Comptes gelés', cls: 'bg-sky-100 text-sky-800' },
+  AGENT_FLOAT_SUSPENDED: { icon: '🏪', label: 'Agent suspendu', cls: 'bg-sky-100 text-sky-800' },
+};
+const hms = (d: string) => new Date(d).toLocaleTimeString('fr-FR', { hour: '2-digit', minute: '2-digit', second: '2-digit' });
 const hm = (d: string) => new Date(d).toLocaleTimeString('fr-FR', { hour: '2-digit', minute: '2-digit' });
 
-export function IllicoPhone({ notes, tick, onAnswer, refresh, initial = 'victim-papy', height = 560 }: {
+export function IllicoPhone({ notes, tick, onAnswer, refresh, initial = 'victim-papy', height = 560, events = [], live = null }: {
   notes: Notification[]; tick: number; onAnswer: (n: Notification, v: string) => void; refresh: () => void; initial?: string; height?: number;
+  events?: MkEvent[]; live?: string | null;
 }) {
   const [people, setPeople] = useState<ProfileRow[]>([]);
   const [who, setWho] = useState(initial);
-  const [tab, setTab] = useState<'home' | 'send' | 'msgs'>('msgs');
+  const [tab, setTab] = useState<'live' | 'home' | 'send' | 'msgs'>(events.length ? 'live' : 'msgs');
+  // une attaque démarre : le téléphone passe sur le flux en direct
+  useEffect(() => { if (live) setTab('live'); }, [live]);
+  const feed = useMemo(() => events.filter((e) => LIVE[e.type] && (!live || String(e.createdAt) >= live)).slice(0, 60), [events, live]);
   const [me, setMe] = useState<Profile | null>(null);
   const [to, setTo] = useState(''); const [amount, setAmount] = useState(250); const [call, setCall] = useState(false);
   const [res, setRes] = useState<string>(''); const [busy, setBusy] = useState(false);
@@ -32,7 +55,7 @@ export function IllicoPhone({ notes, tick, onAnswer, refresh, initial = 'victim-
   const persona = personas.find((p) => p.id === who) ?? { id: who, label: who, kind: who.startsWith('AG-') ? 'FIELD_AGENT' : 'CUSTOMER' } as Persona;
   const isAgent = persona.kind === 'FIELD_AGENT';
   useEffect(() => { if (isAgent) { setMe(null); return; } api.profile(who).then(setMe).catch(() => setMe(null)); }, [who, tick, isAgent]);
-  useEffect(() => { if (isAgent) setTab('msgs'); setRes(''); }, [who, isAgent]);
+  useEffect(() => { if (isAgent) setTab((t) => (t === 'live' ? t : 'msgs')); setRes(''); }, [who, isAgent]);
   const msgs = notes.filter((n) => n.target === persona.kind && n.targetId === who);
   const unread = msgs.filter((n) => n.choices.length && !n.answer).length;
   const badge = (id: string) => notes.filter((n) => n.targetId === id && n.choices.length && !n.answer).length;
@@ -68,6 +91,21 @@ export function IllicoPhone({ notes, tick, onAnswer, refresh, initial = 'victim-
       </div>
 
       <div className="flex-1 overflow-y-auto bg-neutral-50 p-2.5 text-[13px]">
+        {tab === 'live' && (
+          <div className="space-y-1.5">
+            <p className="flex items-center gap-1.5 px-1 text-[11px] font-bold uppercase text-neutral-500"><span className="h-2 w-2 animate-pulse rounded-full bg-red-600" />Opérations en direct {live ? `depuis ${hm(live)}` : ''}</p>
+            {!feed.length && <p className="mt-8 text-center text-xs text-neutral-400">Lancez une attaque : les dépôts, transferts et retraits s’affichent ici au fil de l’eau.</p>}
+            {feed.map((e) => { const k = LIVE[e.type]; const amt = (e.payload as any)?.amount; return (
+              <div key={e.id} className="flex items-start gap-2 rounded-lg bg-white px-2 py-1.5 shadow-sm">
+                <span className={`mt-0.5 grid h-6 w-6 shrink-0 place-items-center rounded-full text-[11px] ${k.cls}`}>{k.icon}</span>
+                <div className="min-w-0 flex-1">
+                  <p className="flex justify-between gap-1 text-[10px] font-bold text-neutral-500"><span className="truncate">{k.label}{e.actor === 'RED' ? ' · fraudeur' : ''}</span><span className="shrink-0 font-mono">{hms(String(e.createdAt))}</span></p>
+                  <p className="text-[11.5px] leading-snug">{e.summary}</p>
+                </div>
+                {typeof amt === 'number' && <span className="shrink-0 text-[11px] font-black">{money(amt)}</span>}
+              </div>); })}
+          </div>
+        )}
         {tab === 'home' && !isAgent && (
           <div className="space-y-1.5">
             <p className="px-1 text-[11px] font-bold uppercase text-neutral-500">Dernières 24 h</p>
@@ -117,12 +155,12 @@ export function IllicoPhone({ notes, tick, onAnswer, refresh, initial = 'victim-
         )}
       </div>
 
-      <nav className="grid grid-cols-3 border-t border-neutral-200 bg-white text-[11px] font-bold">
-        {([['home', '🏠', 'Accueil'], ['send', '↗', 'Envoyer'], ['msgs', '💬', 'Messages']] as const).map(([id, ic, label]) => (
-          <button key={id} disabled={isAgent && id !== 'msgs'} onClick={() => setTab(id)}
+      <nav className="grid grid-cols-4 border-t border-neutral-200 bg-white text-[11px] font-bold">
+        {([['live', '📡', 'Direct'], ['home', '🏠', 'Accueil'], ['send', '↗', 'Envoyer'], ['msgs', '💬', 'Messages']] as const).map(([id, ic, label]) => (
+          <button key={id} disabled={isAgent && (id === 'home' || id === 'send')} onClick={() => setTab(id)}
             className={`relative py-2 disabled:opacity-30 ${tab === id ? 'text-[#0B2A5B]' : 'text-neutral-400'}`}>
             <div className="text-base leading-none">{ic}</div>{label}
-            {id === 'msgs' && unread > 0 && <span className="absolute right-6 top-1 rounded-full bg-red-600 px-1.5 text-[10px] text-white">{unread}</span>}
+            {id === 'msgs' && unread > 0 && <span className="absolute right-3 top-1 rounded-full bg-red-600 px-1.5 text-[10px] text-white">{unread}</span>}
           </button>
         ))}
       </nav>

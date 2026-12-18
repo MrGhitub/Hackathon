@@ -5,6 +5,8 @@ import { IncidentReport } from './IncidentReport';
 
 const title = (a: Alert) => a.entityType === 'DEVICE' ? `Appareil suspect : ${a.cluster[0]?.name ?? 'compte'}` : a.entityType === 'AGENT' ? `Agent ${a.entityId} : cash remis malgré l'alerte`
   : a.entityType === 'CLUSTER' ? 'Incident : une variante est passée'
+  : a.entityType === 'GUARDIAN' ? (a.reasons.some((r) => r.ruleId === 'GARDIEN_PLAFOND') ? 'Compte vidé en petits montants (plafond 24 h)'
+    : a.reasons.some((r) => r.ruleId === 'GARDIEN_REPUTATION') ? 'Bénéficiaire déjà signalé (réputation)' : 'Arnaque par téléphone (« Est-ce une arnaque ? »)')
   : a.cluster.length > 1 ? `Réseau de ${a.cluster.length} comptes` : `Opération inhabituelle${a.cluster[0] ? ` de ${a.cluster[0].name}` : ''}`;
 export { title as alertTitle };
 

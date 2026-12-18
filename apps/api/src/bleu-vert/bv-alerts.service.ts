@@ -65,7 +65,7 @@ export class BvAlertsService {
 
   async list() {
     const [alerts, actions, customers, logs] = await Promise.all([
-      this.prisma.alert.findMany({ orderBy: { createdAt: 'desc' }, take: 60 }),
+      this.prisma.alert.findMany({ orderBy: { createdAt: 'desc' }, take: 80 }),
       this.prisma.pendingAction.findMany({ orderBy: { createdAt: 'asc' } }),
       this.prisma.customer.findMany({ select: { id: true, name: true, status: true } }),
       this.prisma.actionLog.findMany({ orderBy: { createdAt: 'asc' } }),
@@ -73,6 +73,9 @@ export class BvAlertsService {
     const byId = new Map(customers.map((c) => [c.id, c]));
     return alerts.map((a) => ({
       ...a,
+      // « mis à jour » = dernière action ou décision sur l'incident (et pas sa date de création)
+      updatedAt: new Date(Math.max(a.createdAt.getTime(), ...actions.filter((p) => p.alertId === a.id).map((p) => p.createdAt.getTime()),
+        ...logs.filter((l) => l.alertId === a.id).map((l) => (l.rolledBackAt ?? l.createdAt).getTime()))).toISOString(),
       reasons: parse(a.reasons, []),
       cluster: parse<string[]>(a.clusterIds, []).map((id) => ({ id, name: byId.get(id)?.name ?? id, status: byId.get(id)?.status })),
       clusterIds: undefined,

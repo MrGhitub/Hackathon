@@ -43,7 +43,15 @@ export class RedDefenseService {
       const runId = `run-${Date.now()}-d${this.seq}`;
       this.config.setShield(shield);
       this.config.markScenarioStart();
-      const api = createBackendIllicoApi(this.illico, this.prisma);
+      const base = createBackendIllicoApi(this.illico, this.prisma);
+      // l'adaptateur de l'équipe n'émet pas d'événement pour un dépôt : on l'ajoute ici pour que le téléphone le montre en direct
+      const api = { ...base, cashin: async (input: { customerId: string; amount: number }, ctx: any) => {
+        const r = await base.cashin(input, ctx);
+        const c = await this.prisma.customer.findUnique({ where: { id: input.customerId }, select: { name: true } });
+        await this.events.emit({ type: 'CASHIN_DONE' as any, actor: 'SYSTEM', summary: `Dépôt de ${input.amount} $ sur le compte de ${c?.name ?? input.customerId}`,
+          payload: { txId: r.txId, customerId: input.customerId, amount: input.amount }, scenarioRunId: runId });
+        return r;
+      } } as typeof base;
       const run = new RunCtx({ runId, shield, stepDelayMs, eventBus: createBackendEventBus(this.events), runSeq: this.seq });
       const port: GuardedTransferPort = {
         transfer: (dto, ctx) => this.protection.transfer(dto, ctx) as any,

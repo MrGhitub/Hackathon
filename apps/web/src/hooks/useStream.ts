@@ -20,7 +20,7 @@ export function useStream() {
         const ev: MkEvent = JSON.parse(m.data);
         setEvents((prev) => (ev.payload?.reset ? [ev] : [ev, ...prev].slice(0, 200)));
         window.clearTimeout(timer.current);
-        timer.current = window.setTimeout(() => setTick((t) => t + 1), 150);
+        timer.current = window.setTimeout(() => setTick((t) => t + 1), 400);
       };
       es.onerror = () => { setOnline(false); es?.close(); retry = window.setTimeout(connect, 2000); };
     };

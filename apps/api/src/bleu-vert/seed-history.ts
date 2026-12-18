@@ -22,7 +22,7 @@ export async function seedHistory(prisma: PrismaClient) {
     { code: 'AG-010', name: 'Kingasani', zone: 'TSHANGU' }, { code: 'AG-011', name: 'Ngaliema', zone: 'LUKUNGA' }, { code: 'AG-012', name: 'Kalamu', zone: 'FUNA' },
     { code: 'AG-013', name: 'Ngaba', zone: 'MONT-AMBA' }, { code: 'AG-014', name: 'Barumbu', zone: 'LUKUNGA' },
   ];
-  for (const a of agents) await prisma.fieldAgent.create({ data: { ...a, float: between(3000, 9000) } });
+  await prisma.fieldAgent.createMany({ data: agents.map((a) => ({ ...a, float: between(3000, 9000) })) });
   const quiet = ['AG-001', 'AG-002', 'AG-003', 'AG-004', 'AG-006', 'AG-011', 'AG-012', 'AG-013', 'AG-014'];
 
   // 40 clients ordinaires de plus, avec 90 jours d'habitudes
@@ -35,15 +35,17 @@ export async function seedHistory(prisma: PrismaClient) {
     ids.push(id);
   }
   const phone = new Map((await prisma.customer.findMany({ where: { id: { in: ids } } })).map((c) => [c.id, c.phone]));
+  const rows: any[] = [];
   for (const id of ids) {
     const agent = pick(quiet), base = between(20, 70), friends = [pick(ids), pick(ids)].filter((x) => x !== id);
     for (let k = 0; k < between(6, 12); k++)
-      await prisma.transaction.create({ data: { type: 'CASHOUT', customerId: id, agentCode: agent, amount: base + between(-10, 10), status: 'COMPLETED', createdAt: hoursAgo(between(2, 90) * DAY + between(0, 10)) } });
+      rows.push({ type: 'CASHOUT', customerId: id, agentCode: agent, amount: base + between(-10, 10), status: 'COMPLETED', createdAt: hoursAgo(between(2, 90) * DAY + between(0, 10)) });
     for (let k = 0; k < between(3, 8); k++) {
       const to = pick(friends.length ? friends : ids); if (to === id) continue;
-      await prisma.transaction.create({ data: { type: 'TRANSFER', customerId: id, toCustomerId: to, toPhone: phone.get(to), amount: between(5, 60), status: 'COMPLETED', createdAt: hoursAgo(between(2, 90) * DAY) } });
+      rows.push({ type: 'TRANSFER', customerId: id, toCustomerId: to, toPhone: phone.get(to), amount: between(5, 60), status: 'COMPLETED', createdAt: hoursAgo(between(2, 90) * DAY) });
     }
   }
+  await prisma.transaction.createMany({ data: rows }); // une seule requête : la remise à zéro reste rapide
 
   // ---- incidents passés, déjà traités ----
   const ev = (type: string, actor: string, summary: string, at: Date, payload: object = {}) =>

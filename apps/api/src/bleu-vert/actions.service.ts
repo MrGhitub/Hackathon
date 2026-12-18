@@ -211,6 +211,11 @@ export class ActionsService implements OnModuleInit, OnModuleDestroy {
     return { ok: true };
   }
 
+  /** Trace d'un contrôle du Gardien (non annulable : le message est déjà parti). */
+  note(alertId: string, name: string, args: any, summary: string) {
+    return this.record(name, args, { alertId, level: 1, mode: 'AUTO', actor: 'BLUE' }, summary, null);
+  }
+
   /** Action validée par la route de l'équipe (POST /alerts/:id/approve) : déjà exécutée par l'équipe, on la journalise pour pouvoir l'annuler. */
   async logExternal(alertId: string, name: string, args: any) {
     const m: ActMeta = { alertId, level: 3, mode: 'APPROVED', actor: 'HUMAN' };

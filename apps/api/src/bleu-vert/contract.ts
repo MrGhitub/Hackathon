@@ -108,6 +108,9 @@ export const ACTION_LABELS: Record<string, string> = {
   freeze_cluster: 'Geler les comptes du groupe',
   suspend_agent_float: "Suspendre le float de l'agent",
   activate_rule: 'Activer la règle proposée',
+  scam_check: '« Est-ce une arnaque ? » envoyé à la victime',
+  scam_answer: 'Réponse de la victime',
+  cooling_cap: 'Plafond 24 h appliqué',
 };
 
 export interface PlaybookDef {

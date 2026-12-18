@@ -22,6 +22,11 @@ async function call<T>(path: string, init?: RequestInit): Promise<T> {
   }
   return res.json();
 }
+export function saveBlob(blob: Blob, filename: string) {
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a'); a.href = url; a.download = filename; document.body.appendChild(a); a.click(); a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
 const post = <T,>(path: string, body: unknown = {}) => call<T>(path, { method: 'POST', body: JSON.stringify(body) });
 
 export interface Metrics { database?: { label: string; engine: string }; savedUsd: number; passedUsd: number; frozenAccounts: number; suspendedAgents: number; detectionMs: number | null; shield: boolean;
@@ -33,7 +38,7 @@ export interface ActionLog { id: string; alertId: string | null; playbookId: str
   rolledBackAt: string | null; rollbackNote: string | null; createdAt: string }
 export interface Alert { id: string; entityType: string; entityId: string; score: number; reasons: { ruleId: string; label: string; weight: number }[];
   explanation: string | null; status: string; createdAt: string; cluster: { id: string; name: string; status?: string }[]; actions: Action[];
-  severity: number; escalated: boolean; playbooks: string[]; executed: ActionLog[] }
+  severity: number; escalated: boolean; playbooks: string[]; executed: ActionLog[]; updatedAt?: string }
 export interface Condition { metric: string; op: string; value: number }
 export interface Playbook { id: string; policyId: string | null; policyName: string | null; name: string; description: string; conditions: Condition[]; readable: string;
   severity: number; actions: string[]; status: 'PROPOSED' | 'ACTIVE' | 'DISABLED'; excerpt: string | null;
@@ -77,13 +82,13 @@ export const api = {
   activateRule: (id: string) => post(`/rules/${id}/activate`),
   run: async (variant: 'BASE' | 'EVASION', shield: boolean) => {
     redRunning = { runId: '', variant };
-    try { return await post<RedResult>('/red/run', { variant, shield, stepDelayMs: 700 }); } finally { redRunning = null; }
+    try { return await post<RedResult>('/red/run', { variant, shield, stepDelayMs: 300 }); } finally { redRunning = null; }
   },
   /** Attaques Rouges ajoutées, qui visent les défenses Bleu/Vert. */
   attacks: () => call<{ id: DefenseAttack; label: string }[]>('/red/defense'),
   attack: async (attack: DefenseAttack, shield: boolean) => {
     redRunning = { runId: '', variant: attack };
-    try { return await post<DefenseResult>('/red/defense/run', { attack, shield, stepDelayMs: 500 }); } finally { redRunning = null; }
+    try { return await post<DefenseResult>('/red/defense/run', { attack, shield, stepDelayMs: 250 }); } finally { redRunning = null; }
   },
   reset: () => post('/bv/reset'),
   shield: (enabled: boolean) => post('/demo/shield', { enabled }),
@@ -116,6 +121,12 @@ export const api = {
   reputation: (phone: string) => call<Reputation & { phone: string; name: string }>(`/bv/beneficiaries/${encodeURIComponent(phone)}`),
   cooling: (enabled: boolean) => post<{ cooling: boolean }>('/bv/cooling', { enabled }),
   report: (alertId: string) => call<Report>(`/bv/alerts/${alertId}/report`),
+  /** Télécharge le rapport en PDF (rendu côté serveur). */
+  reportPdf: async (alertId: string, filename: string) => {
+    const res = await fetch(`${API_URL}/bv/alerts/${alertId}/report.pdf`);
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    saveBlob(await res.blob(), filename);
+  },
   copilot: (question: string) => post<{ answer: string; mode: 'IA' | 'SANS_IA' }>('/bv/copilot', { question }),
   profiles: () => call<ProfileRow[]>('/bv/profiles'),
   profile: (id: string) => call<Profile>(`/bv/profiles/${id}`),
