@@ -1,131 +1,279 @@
 import { Injectable, Logger } from '@nestjs/common';
-import { METRICS, type Features } from '@mokengeli/shared';
-import { PrismaService } from '../prisma.service';
-import { EventsService } from '../events/events.service';
+import { MetricName, RuleDefinition } from '@mokengeli/shared';
 import { AlertsService } from '../alerts/alerts.service';
+import { EventsService } from '../events/events.service';
+import { GraphService } from '../graph/graph.service';
 import { LlmService } from '../llm/llm.service';
-import { RiskService } from '../risk/risk.service';
-import { BLUE_TOOLS, ToolsService } from './tools.service';
-import { PolicyEngine } from './policy-engine.service';
-import { ActionsService } from '../actions/actions.service';
-import { BLUE_PROMPT, LEARN_PROMPT } from './prompt';
-import { TEMPLATES } from '../guardian/templates';
-import { DEMO, FALLBACK_LEARNED_RULE } from '../demo.config';
-import { money, parse } from '../util';
+import { PrismaService } from '../prisma/prisma.service';
+import { FeaturesService } from '../risk/features.service';
+import { RulesService } from '../rules/rules.service';
+import { BLUE_TOOLS, BlueToolsService } from './blue-tools.service';
+
+const BLUE_PROMPT = `Tu es l'agent Bleu de MOKENGELI, analyste antifraude d'illicocash (portefeuille mobile de Rawbank, RDC).
+Environnement de SIMULATION. Ta spécialité : les réseaux de mules, c'est-à-dire des comptes récents, souvent ouverts en série
+depuis le même téléphone, qui reçoivent l'argent de victimes d'arnaques (faux gains, faux agents Rawbank),
+se le renvoient entre eux, puis le retirent en cash chez des agents de terrain.
+Certains comptes du réseau sont anciens : ce sont des comptes « prêtés » au fraudeur par leurs titulaires.
+Ne les considère pas comme fiables parce qu'ils sont anciens, mais ne présume pas non plus que leur
+titulaire est complice : il peut avoir été manipulé ou piraté. Demande-lui (ask_account_holders).
+Sur illicocash, une session est liée à un seul téléphone : une re-liaison récente d'un compte ancien est un signal fort.
+
+Pour chaque alerte :
+1. Récupère le contexte : alerte, groupe de comptes liés, agent de terrain.
+2. Agis d'abord avec des mesures réversibles : mettre en attente les retraits du groupe, prévenir
+   l'agent de terrain, prévenir les victimes.
+3. Propose ensuite freeze_cluster et, si au moins 3 comptes du groupe ont retiré chez le même agent,
+   suspend_agent_float. Ces actions attendent une validation humaine : propose-les, n'insiste pas.
+4. Ne conclus jamais qu'un agent de terrain est complice : signale seulement les faits.
+5. Termine par une explication de 3 phrases maximum, en français simple, pour un analyste de Rawbank :
+   combien de comptes, quels liens, combien d'argent en jeu.
+N'invente aucune donnée : utilise uniquement les résultats des outils.`;
+
+const ALLOWED_METRICS: MetricName[] = [
+  'rebind_age_hours',
+  'account_age_hours',
+  'passthrough_ratio_24h',
+  'distinct_senders_24h',
+  'inflow_ratio_avg_24h',
+  'cluster_size',
+  'sync_cashout_accounts_2h',
+  'amount',
+];
 
 @Injectable()
 export class BlueService {
-  private log = new Logger('Bleu');
-  private chain: Promise<unknown> = Promise.resolve();
-  /** Les traitements de l'agent Bleu passent un par un (évite les doublons de demandes de validation). */
-  enqueue<T>(fn: () => Promise<T>): Promise<T> {
-    const run = this.chain.then(fn, fn);
-    this.chain = run.catch((e) => this.log.error(e?.message ?? e));
-    return run;
-  }
-  /** Attend la fin des traitements en cours (tests, reset). */
-  idle() { return this.chain.then(() => undefined); }
-  constructor(private prisma: PrismaService, private events: EventsService, private alerts: AlertsService, private llm: LlmService,
-    private tools: ToolsService, private risk: RiskService, private engine: PolicyEngine, private actions: ActionsService) {}
+  private readonly logger = new Logger(BlueService.name);
 
-  /**
-   * Point d'entrée sur une nouvelle alerte.
-   * 1. La politique (playbooks actifs) est appliquée de façon déterministe, avec ou sans LLM.
-   * 2. Si le LLM est disponible, il enquête avec ses outils et rédige l'explication ; sinon, gabarit.
-   */
-  async handle(alertId: string) {
-    const applied = await this.applyPolicy(alertId);
-    if (!this.llm.enabled) return this.finish(alertId, await this.templateExplanation(alertId, applied), 'FALLBACK');
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly alerts: AlertsService,
+    private readonly graph: GraphService,
+    private readonly events: EventsService,
+    private readonly llm: LlmService,
+    private readonly tools: BlueToolsService,
+    private readonly features: FeaturesService,
+    private readonly rules: RulesService,
+  ) {}
+
+  async handle(alertId: string): Promise<void> {
+    if (!this.llm.isEnabled()) {
+      return this.fallback(alertId);
+    }
+
     try {
-      const policyNote = applied.length
-        ? `Politique déjà appliquée : ${applied.map((p) => `${p.id} « ${p.name} » (niveau ${p.severity})`).join(', ')}.`
-        : 'Aucun playbook de la politique ne couvre ce cas : propose seulement, un ingénieur décidera.';
-      const text = await this.llm.runAgent(BLUE_PROMPT, `Nouvelle alerte ${alertId}. ${policyNote} Enquête et explique.`, BLUE_TOOLS,
-        (name, input) => this.tools.run(name, input, { alertId }));
-      await this.finish(alertId, text || (await this.templateExplanation(alertId, applied)), 'LLM');
-    } catch (e: any) {
-      this.log.warn(`LLM indisponible (${e.message}) : explication par gabarit`);
-      await this.finish(alertId, await this.templateExplanation(alertId, applied), 'FALLBACK');
+      const messages: any[] = [{ role: 'user', content: `Nouvelle alerte ${alertId}. Analyse et agis.` }];
+      for (let step = 0; step < 8; step++) {
+        const res = await this.llm.chat({
+          system: BLUE_PROMPT,
+          tools: BLUE_TOOLS,
+          messages,
+          maxTokens: 900,
+        });
+        messages.push({ role: 'assistant', content: res.rawContent });
+
+        if (res.stopReason !== 'tool_use') {
+          const text = res.text || 'Analyse terminée.';
+          await this.alerts.setExplanation(alertId, text);
+          await this.events.emit({
+            type: 'BLUE_DECISION',
+            actor: 'BLUE',
+            summary: text,
+            payload: { alertId },
+          });
+          return;
+        }
+
+        const results = [];
+        for (const call of res.toolCalls) {
+          const output = await this.tools.run(call.name, call.input, alertId);
+          results.push({ type: 'tool_result', tool_use_id: call.id, content: JSON.stringify(output) });
+        }
+        messages.push({ role: 'user', content: results });
+      }
+      await this.fallback(alertId);
+    } catch (err) {
+      this.logger.warn(`Blue LLM fallback for alert ${alertId}: ${(err as Error).message}`);
+      await this.fallback(alertId);
     }
   }
 
-  /** Conservé pour compatibilité : le fallback = politique + gabarit, sans LLM. */
-  async fallback(alertId: string) {
-    const applied = await this.applyPolicy(alertId);
-    await this.finish(alertId, await this.templateExplanation(alertId, applied), 'FALLBACK');
-  }
-
-  private async applyPolicy(alertId: string) {
+  async fallback(alertId: string): Promise<void> {
     const alert = await this.alerts.get(alertId);
+    if (alert.entityType !== 'TRANSACTION') return;
+
     const tx = await this.prisma.transaction.findUnique({ where: { id: alert.entityId } });
-    if (!tx) return [];
-    const cl: any = await this.tools.clusterContext(tx.customerId);
-    await this.alerts.addToCluster(alertId, cl.customerIds);
-    // la mise en attente décidée par le moteur de règles est journalisée (donc annulable)
-    await this.actions.execute('hold_transactions', { txIds: [tx.id], reason: `score ${alert.score}` }, { alertId, level: 1, mode: 'AUTO', actor: 'BLUE' });
-    return this.engine.apply(alertId, tx.id);
-  }
-
-  private async finish(alertId: string, explanation: string, mode: 'LLM' | 'FALLBACK') {
-    await this.alerts.setExplanation(alertId, explanation);
-    await this.events.emit({ type: 'BLUE_DECISION', actor: 'BLUE', summary: explanation, payload: { alertId, mode } });
-  }
-
-  private async templateExplanation(alertId: string, applied: { id: string; name: string; severity: number }[] = []) {
-    const alert = await this.alerts.get(alertId);
-    const tx = await this.prisma.transaction.findUnique({ where: { id: alert.entityId } });
-    if (!tx) return 'Alerte sans transaction.';
-    const cl: any = await this.tools.clusterContext(tx.customerId);
-    const pol = applied.length ? ` Politique appliquée : ${applied.map((p) => `${p.id} (niveau ${p.severity})`).join(', ')}.` : '';
-    if (cl.clusterSize <= 1) {
-      const c = await this.prisma.customer.findUnique({ where: { id: tx.customerId } });
-      return `Opération inhabituelle de ${c?.name ?? 'ce client'} : retrait de ${money(tx.amount)} chez ${tx.agentCode ?? 'un agent'}, loin de ses habitudes.${pol}`;
-    }
-    const recent = cl.accounts.filter((a: any) => a.ageDays < 7).length;
-    return TEMPLATES.explanation(cl.clusterSize, recent, cl.clusterSize - recent, cl.upstreamVictimIds.length, cl.moneyAtStake, tx.agentCode ?? 'un agent') + pol;
-  }
-
-  /** Nouveau retrait d'un compte déjà couvert par une alerte ouverte : politique appliquée, sans relancer le LLM. */
-  async onClusterCashout(alertId: string, txId: string) {
-    const tx = await this.prisma.transaction.findUnique({ where: { id: txId } });
     if (!tx) return;
-    const alert = await this.alerts.get(alertId);
-    const cl: any = await this.tools.clusterContext(tx.customerId);
-    await this.alerts.addToCluster(alertId, cl.customerIds);
-    await this.actions.execute('hold_transactions', { txIds: [txId], reason: 'Compte du réseau déjà signalé' }, { alertId, level: 1, mode: 'AUTO', actor: 'BLUE' });
-    await this.engine.apply(alertId, txId);
-    // la demande de gel couvre désormais tout le groupe
-    const cluster = [...new Set([...parse<string[]>(alert.clusterIds, []), ...cl.customerIds])];
-    const freeze = await this.prisma.pendingAction.findFirst({ where: { alertId, name: 'freeze_cluster', status: 'PENDING' } });
-    if (freeze) await this.prisma.pendingAction.update({ where: { id: freeze.id }, data: { args: JSON.stringify({ ...parse<any>(freeze.args, {}), customerIds: cluster }) } });
-    if (!(await this.alerts.get(alertId)).explanation) await this.alerts.setExplanation(alertId, await this.templateExplanation(alertId));
+
+    const cluster = await this.graph.clusterOf(tx.customerId);
+    const pendingTxs = await this.prisma.transaction.findMany({
+      where: {
+        type: 'CASHOUT',
+        customerId: { in: cluster },
+        status: { in: ['PENDING', 'HELD'] },
+      },
+      select: { id: true },
+    });
+
+    await this.tools.run(
+      'hold_transactions',
+      { txIds: pendingTxs.map((t) => t.id), reason: 'Réseau de mules détecté' },
+      alertId,
+    );
+
+    if (tx.agentCode) {
+      const customer = await this.prisma.customer.findUnique({ where: { id: tx.customerId } });
+      await this.tools.run(
+        'warn_field_agent',
+        {
+          code: tx.agentCode,
+          txId: tx.id,
+          message: `⚠️ MOKENGELI : retrait de ${tx.amount} $ pour ${customer?.name ?? 'Client'} SUSPENDU. Ne remettez pas l'argent. Demandez une pièce d'identité et contactez le support.`,
+        },
+        alertId,
+      );
+    }
+
+    const victims = await this.graph.upstreamVictims(cluster);
+    if (victims.length > 0) {
+      await this.tools.run('notify_victims', { customerIds: victims }, alertId);
+    }
+
+    const oldAccounts = await this.graph.oldAccountsIn(cluster);
+    if (oldAccounts.length > 0) {
+      await this.tools.run('ask_account_holders', { customerIds: oldAccounts }, alertId);
+    }
+
+    await this.tools.run(
+      'freeze_cluster',
+      { customerIds: cluster, reason: `${cluster.length} comptes liés détectés` },
+      alertId,
+    );
+
+    if (tx.agentCode) {
+      const recentClusterCashouts = await this.countRecentClusterCashouts(tx.agentCode, cluster);
+      if (recentClusterCashouts >= 3) {
+        await this.tools.run(
+          'suspend_agent_float',
+          { code: tx.agentCode, reason: `${recentClusterCashouts} retraits groupés de comptes liés chez ${tx.agentCode}` },
+          alertId,
+        );
+      }
+    }
+
+    const explanation = await this.buildExplanation(cluster, oldAccounts, victims);
+    await this.alerts.setExplanation(alertId, explanation);
+    await this.events.emit({
+      type: 'BLUE_DECISION',
+      actor: 'BLUE',
+      summary: explanation,
+      payload: { alertId, clusterSize: cluster.length },
+    });
   }
 
-  /** Boucle d'apprentissage (spec §12) : après une variante passée, proposer une règle testée sur l'historique. */
-  async learn(runId: string) {
-    const passed = await this.prisma.transaction.findMany({ where: { scenarioRunId: runId, isFraud: true, type: 'CASHOUT', status: 'COMPLETED' } });
-    if (!passed.length) return;
-    const total = passed.reduce((s, t) => s + t.amount, 0);
-    const alert = await this.alerts.raise('CLUSTER', runId, { score: 0, reasons: [{ ruleId: 'APPRENTISSAGE', label: 'Fraude passée malgré les règles actives', weight: 0 }] },
-      [...new Set(passed.map((t) => t.customerId))], `Incident : ${money(total)} sont passés (${passed.length} retraits)`, 3);
-    const snap = await this.risk.snapshot();
-    const feats: Features[] = passed.map((t) => snap.features(t, t.createdAt, { linkOnSyncCashout: false, symmetricSync: true }));
-    const ctx = { alertId: alert.id };
-    let explanation = '';
-    if (this.llm.enabled) {
-      try {
-        const brief = JSON.stringify({ retraitsPasses: passed.map((t, i) => ({ agent: t.agentCode, montant: t.amount, metriques: feats[i] })), metriquesDisponibles: METRICS });
-        explanation = await this.llm.runAgent(LEARN_PROMPT, `Incident ${runId} : ${money(total)} sont passés. Données : ${brief}`,
-          BLUE_TOOLS.filter((t) => t.name === 'propose_rule'), (name, input) => this.tools.run(name, input, ctx), 4);
-      } catch (e: any) { this.log.warn(`LLM indisponible pour l'apprentissage (${e.message})`); }
+  private async countRecentClusterCashouts(agentCode: string, clusterIds: string[]): Promise<number> {
+    const hourAgo = new Date(Date.now() - 3600 * 1000);
+    const txs = await this.prisma.transaction.findMany({
+      where: {
+        type: 'CASHOUT',
+        agentCode,
+        customerId: { in: clusterIds },
+        createdAt: { gte: hourAgo },
+      },
+      select: { customerId: true },
+    });
+    return new Set(txs.map((t) => t.customerId)).size;
+  }
+
+  private async buildExplanation(clusterIds: string[], oldAccountIds: string[], victimIds: string[]): Promise<string> {
+    const newCount = clusterIds.length - oldAccountIds.length;
+    const transfers = await this.prisma.transaction.findMany({
+      where: {
+        type: 'TRANSFER',
+        customerId: { in: victimIds.length > 0 ? victimIds : clusterIds },
+        toCustomerId: { in: clusterIds },
+      },
+    });
+    const totalAtStake = transfers.reduce((s, t) => s + t.amount, 0);
+
+    const parts: string[] = [];
+    if (oldAccountIds.length > 0) {
+      parts.push(
+        `Réseau de ${clusterIds.length} comptes détecté : ${newCount} comptes récents créés en série et ${oldAccountIds.length} comptes anciens prêtés ou re-liés.`,
+      );
+    } else {
+      parts.push(
+        `Réseau de ${clusterIds.length} comptes récents détecté : les retraits sont synchronisés dans la même zone avec l'argent d'expéditeurs jamais vus.`,
+      );
     }
-    const proposed = await this.prisma.pendingAction.findFirst({ where: { alertId: alert.id, name: 'activate_rule' } });
-    if (!proposed) {
-      await this.tools.run('propose_rule', { definition: FALLBACK_LEARNED_RULE.def, weight: FALLBACK_LEARNED_RULE.weight, label: FALLBACK_LEARNED_RULE.label, rationale: FALLBACK_LEARNED_RULE.rationale }, ctx);
-      explanation = FALLBACK_LEARNED_RULE.rationale;
+    parts.push(
+      `Les fonds proviennent de ${victimIds.length || 1} victime(s) pour un total de ${totalAtStake} $ en jeu.`,
+    );
+    parts.push(
+      `Les retraits sont suspendus, l'agent et les victimes ont été prévenus ; le gel du groupe attend votre validation.`,
+    );
+    return parts.join(' ');
+  }
+
+  async learnFromMissedFrauds(missedTxIds: string[]) {
+    const fallbackRule = {
+      label: "Retraits synchronisés dans une même zone avec l'argent d'expéditeurs jamais vus",
+      definition: {
+        metric: 'sync_cashout_accounts_2h' as MetricName,
+        op: '>=' as const,
+        value: 3,
+        when: [],
+      },
+      weight: 60,
+      rationale:
+        'Plusieurs comptes récents alimentés par des expéditeurs jamais vus retirent en cash dans la même zone et dans la même fenêtre de 2 heures.',
+    };
+
+    if (!this.llm.isEnabled() || missedTxIds.length === 0) {
+      return this.rules.propose(fallbackRule);
     }
-    const text = explanation || FALLBACK_LEARNED_RULE.rationale;
-    await this.alerts.setExplanation(alert.id, `${money(total)} sont passés. ${text}`);
-    await this.events.emit({ type: 'BLUE_DECISION', actor: 'BLUE', summary: text, payload: { alertId: alert.id, mode: this.llm.enabled ? 'LLM' : 'FALLBACK' } });
+
+    try {
+      const sampleMetrics = await Promise.all(
+        missedTxIds.slice(0, 6).map((txId) => this.features.compute({ kind: 'CASHOUT', txId })),
+      );
+      const proposal = await this.llm.tryJsonPrompt<{
+        label: string;
+        metric: MetricName;
+        op: '>=' | '>' | '<=' | '<' | '==' | '!=';
+        value: number;
+        when?: any[];
+        weight: number;
+        rationale: string;
+      }>(
+        `Tu es l'agent Bleu de MOKENGELI. Des retraits frauduleux ont contourné les règles actuelles.
+Propose UNE règle JSON en utilisant UNIQUEMENT la liste fermée de métriques : ${ALLOWED_METRICS.join(', ')}.
+Réponds uniquement en JSON : { "label": "...", "metric": "...", "op": ">=", "value": 3, "when": [], "weight": 60, "rationale": "..." }`,
+        `Métriques observées sur les ${missedTxIds.length} fraudes passées : ${JSON.stringify(sampleMetrics)}`,
+      );
+
+      if (
+        proposal &&
+        ALLOWED_METRICS.includes(proposal.metric) &&
+        typeof proposal.value === 'number' &&
+        typeof proposal.weight === 'number'
+      ) {
+        const def: RuleDefinition = {
+          metric: proposal.metric,
+          op: proposal.op ?? '>=',
+          value: proposal.value,
+          when: Array.isArray(proposal.when) ? proposal.when : [],
+        };
+        return this.rules.propose({
+          label: proposal.label || fallbackRule.label,
+          definition: def,
+          weight: Math.min(80, Math.max(30, proposal.weight)),
+          rationale: proposal.rationale || fallbackRule.rationale,
+        });
+      }
+    } catch (err) {
+      this.logger.warn(`LLM learnFromMissedFrauds fallback: ${(err as Error).message}`);
+    }
+
+    return this.rules.propose(fallbackRule);
   }
 }

@@ -1,90 +1,269 @@
-import { Injectable, NotFoundException } from '@nestjs/common';
-import { ACTION_LABELS, type RiskResult } from '@mokengeli/shared';
-import { PrismaService } from '../prisma.service';
+import { Injectable } from '@nestjs/common';
+import { RiskResult } from '@mokengeli/shared';
 import { EventsService } from '../events/events.service';
-import { parse } from '../util';
-
-export { ACTION_LABELS };
+import { RuntimeConfigService } from '../events/runtime-config.service';
+import { PrismaService } from '../prisma/prisma.service';
+import { RulesService } from '../rules/rules.service';
 
 @Injectable()
 export class AlertsService {
-  constructor(private prisma: PrismaService, private events: EventsService) {}
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly events: EventsService,
+    private readonly config: RuntimeConfigService,
+    private readonly rules: RulesService,
+  ) {}
 
-  async raise(entityType: 'TRANSACTION' | 'CLUSTER' | 'AGENT' | 'DEVICE', entityId: string, risk: Pick<RiskResult, 'score' | 'reasons'>, clusterIds: string[], summary: string, severity = 2) {
+  async get(alertId: string) {
+    return this.prisma.alert.findUniqueOrThrow({ where: { id: alertId } });
+  }
+
+  async raise(
+    entityType: 'TRANSACTION' | 'CLUSTER' | 'AGENT',
+    entityId: string,
+    risk: RiskResult,
+    clusterIds: string[] = [],
+  ) {
+    this.config.markDetection();
+
     const alert = await this.prisma.alert.create({
-      data: { entityType, entityId, score: risk.score, reasons: JSON.stringify(risk.reasons), clusterIds: JSON.stringify(clusterIds), severity },
+      data: {
+        entityType,
+        entityId,
+        clusterIds: JSON.stringify(clusterIds),
+        score: risk.score,
+        reasons: JSON.stringify(risk.reasons),
+        status: 'OPEN',
+      },
     });
-    await this.events.emit({ type: 'ALERT_RAISED', actor: 'SYSTEM', summary, payload: { alertId: alert.id, entityType, entityId, score: risk.score, clusterIds, severity } });
+
+    if (clusterIds.length >= 2) {
+      await this.events.emit({
+        type: 'CLUSTER_DETECTED',
+        actor: 'SYSTEM',
+        summary: `Groupe lié détecté : ${clusterIds.length} comptes`,
+        payload: { alertId: alert.id, clusterIds },
+      });
+    }
+
+    await this.events.emit({
+      type: 'ALERT_RAISED',
+      actor: 'SYSTEM',
+      summary: `Alerte ${entityType} (score ${risk.score}/100)`,
+      payload: {
+        alertId: alert.id,
+        entityType,
+        entityId,
+        clusterIds,
+        score: risk.score,
+        reasons: risk.reasons,
+      },
+    });
+
     return alert;
   }
 
-  /** Alerte ouverte qui couvre déjà ce compte (évite de relancer l'agent Bleu pour chaque retrait du même réseau). */
-  async openForCustomer(customerId: string) {
-    const open = await this.prisma.alert.findMany({ where: { status: 'OPEN', entityType: { in: ['TRANSACTION', 'CLUSTER'] } }, orderBy: { createdAt: 'desc' } });
-    return open.find((a) => parse<string[]>(a.clusterIds, []).includes(customerId));
+  async setExplanation(alertId: string, explanation: string) {
+    return this.prisma.alert.update({
+      where: { id: alertId },
+      data: { explanation },
+    });
   }
 
-  async get(id: string) {
-    const a = await this.prisma.alert.findUnique({ where: { id } });
-    if (!a) throw new NotFoundException('alerte inconnue');
-    return a;
-  }
+  async createPendingAction(params: {
+    alertId: string;
+    name: 'freeze_cluster' | 'suspend_agent_float' | 'activate_rule';
+    args: Record<string, any>;
+    rationale: string;
+  }) {
+    // Avoid creating duplicate pending actions of the same type for the same target
+    const existing = await this.prisma.pendingAction.findMany({
+      where: { name: params.name, status: 'PENDING' },
+    });
+    const serializedArgs = JSON.stringify(params.args);
+    const dup = existing.find((a) => {
+      try {
+        const parsed = JSON.parse(a.args);
+        if (params.name === 'suspend_agent_float') return parsed.code === params.args.code;
+        if (params.name === 'freeze_cluster') {
+          const prevIds = [...(parsed.customerIds ?? [])].sort().join(',');
+          const nextIds = [...(params.args.customerIds ?? [])].sort().join(',');
+          return prevIds === nextIds;
+        }
+        return a.args === serializedArgs;
+      } catch {
+        return a.args === serializedArgs;
+      }
+    });
+    if (dup) return dup;
 
-  async setExplanation(id: string, text: string) {
-    await this.prisma.alert.update({ where: { id }, data: { explanation: text } });
-  }
+    const action = await this.prisma.pendingAction.create({
+      data: {
+        alertId: params.alertId,
+        name: params.name,
+        args: serializedArgs,
+        rationale: params.rationale,
+        status: 'PENDING',
+      },
+    });
 
-  async addToCluster(id: string, ids: string[]) {
-    const a = await this.get(id);
-    const set = new Set([...parse<string[]>(a.clusterIds, []), ...ids]);
-    await this.prisma.alert.update({ where: { id }, data: { clusterIds: JSON.stringify([...set]) } });
-  }
+    await this.events.emit({
+      type: 'ACTION_PENDING_APPROVAL',
+      actor: 'BLUE',
+      summary: `Action en attente de validation : ${params.name}`,
+      payload: {
+        actionId: action.id,
+        alertId: params.alertId,
+        name: params.name,
+        args: params.args,
+        rationale: params.rationale,
+      },
+    });
 
-  /** Demande en attente. level 3 = attend un ingénieur ; level 2 = exécutée seule à autoAt si personne ne décide. */
-  async createPending(alertId: string, name: string, args: Record<string, any>, rationale: string,
-    o: { level?: number; autoAt?: Date | null; playbookId?: string | null } = {}) {
-    const keyOf = (n: string, a: any, aId: string) => JSON.stringify(n === 'suspend_agent_float' ? { code: a.code } : n === 'activate_rule' ? { ruleId: a.ruleId }
-      : n === 'freeze_account' ? { customerId: a.customerId } : { alertId: aId });
-    const existing = await this.prisma.pendingAction.findMany({ where: { name, status: 'PENDING' } });
-    const key = keyOf(name, args, alertId);
-    const dup = existing.find((p) => keyOf(name, parse<any>(p.args, {}), p.alertId) === key);
-    if (dup) {
-      if (name === 'freeze_cluster') await this.prisma.pendingAction.update({ where: { id: dup.id }, data: { args: JSON.stringify(args) } });
-      return { pendingActionId: dup.id, status: 'DÉJÀ EN ATTENTE DE VALIDATION HUMAINE' };
-    }
-    const level = o.level ?? 3;
-    const p = await this.prisma.pendingAction.create({ data: { alertId, name, args: JSON.stringify(args), rationale, level, autoAt: o.autoAt ?? null, playbookId: o.playbookId ?? null } });
-    const label = ACTION_LABELS[name] ?? name;
-    await this.events.emit({ type: 'ACTION_PENDING_APPROVAL', actor: 'BLUE',
-      summary: level === 2 ? `Niveau 2 : « ${label} » sera exécuté seul dans ${Math.round(((o.autoAt?.getTime() ?? Date.now()) - Date.now()) / 1000)} s sauf décision d'un ingénieur`
-        : `En attente de validation : ${label}`,
-      payload: { alertId, actionId: p.id, name, args, level, autoAt: o.autoAt ?? null } });
-    return { pendingActionId: p.id, status: level === 2 ? 'EXÉCUTION AUTOMATIQUE À ÉCHÉANCE SAUF DÉCISION HUMAINE' : 'EN ATTENTE DE VALIDATION HUMAINE' };
-  }
-
-  /** Relève la gravité d'une alerte et mémorise les playbooks déclenchés. */
-  async bumpSeverity(id: string, severity: number, playbookIds: string[]) {
-    const a = await this.get(id);
-    const pbs = [...new Set([...parse<string[]>(a.playbooks, []), ...playbookIds])];
-    await this.prisma.alert.update({ where: { id }, data: { severity: Math.max(a.severity, severity), playbooks: JSON.stringify(pbs) } });
+    return action;
   }
 
   async list() {
-    const [alerts, actions, customers, logs] = await Promise.all([
-      this.prisma.alert.findMany({ orderBy: { createdAt: 'desc' }, take: 50 }),
+    const [alerts, actions] = await Promise.all([
+      this.prisma.alert.findMany({ orderBy: { createdAt: 'desc' } }),
       this.prisma.pendingAction.findMany({ orderBy: { createdAt: 'asc' } }),
-      this.prisma.customer.findMany({ select: { id: true, name: true, status: true } }),
-      this.prisma.actionLog.findMany({ orderBy: { createdAt: 'asc' } }),
     ]);
-    const name = new Map(customers.map((c) => [c.id, c]));
-    return alerts.map((a) => ({
-      ...a,
-      reasons: parse(a.reasons, []),
-      cluster: parse<string[]>(a.clusterIds, []).map((id) => ({ id, name: name.get(id)?.name ?? id, status: name.get(id)?.status })),
-      clusterIds: undefined,
-      playbooks: parse<string[]>(a.playbooks, []),
-      actions: actions.filter((p) => p.alertId === a.id).map((p) => ({ ...p, args: parse(p.args, {}), label: ACTION_LABELS[p.name] ?? p.name })),
-      executed: logs.filter((l) => l.alertId === a.id).map((l) => ({ ...l, args: parse(l.args, {}), undo: undefined, reversible: !!l.undo && l.status === 'DONE', label: ACTION_LABELS[l.name] ?? l.name })),
+
+    const actionsByAlert = new Map<string, any[]>();
+    for (const a of actions) {
+      const list = actionsByAlert.get(a.alertId) ?? [];
+      list.push({ ...a, args: JSON.parse(a.args) });
+      actionsByAlert.set(a.alertId, list);
+    }
+
+    return alerts.map((al) => ({
+      ...al,
+      clusterIds: JSON.parse(al.clusterIds || '[]'),
+      reasons: JSON.parse(al.reasons || '[]'),
+      pendingActions: actionsByAlert.get(al.id) ?? [],
     }));
+  }
+
+  async approve(alertId: string, actionId?: string) {
+    const actions = await this.prisma.pendingAction.findMany({
+      where: {
+        alertId,
+        status: 'PENDING',
+        ...(actionId ? { id: actionId } : {}),
+      },
+    });
+
+    const results = [];
+    for (const action of actions) {
+      const args = JSON.parse(action.args);
+      await this.executeAction(action.name, args);
+      const updated = await this.prisma.pendingAction.update({
+        where: { id: action.id },
+        data: { status: 'APPROVED' },
+      });
+      await this.events.emit({
+        type: 'ACTION_APPROVED',
+        actor: 'HUMAN',
+        summary: `Action validée : ${action.name}`,
+        payload: { actionId: action.id, alertId, name: action.name, args },
+      });
+      results.push(updated);
+    }
+
+    const remaining = await this.prisma.pendingAction.count({
+      where: { alertId, status: 'PENDING' },
+    });
+    if (remaining === 0) {
+      await this.prisma.alert.update({ where: { id: alertId }, data: { status: 'RESOLVED' } });
+    }
+
+    return { alertId, approved: results.length };
+  }
+
+  async reject(alertId: string, actionId?: string) {
+    const actions = await this.prisma.pendingAction.findMany({
+      where: {
+        alertId,
+        status: 'PENDING',
+        ...(actionId ? { id: actionId } : {}),
+      },
+    });
+
+    for (const action of actions) {
+      await this.prisma.pendingAction.update({
+        where: { id: action.id },
+        data: { status: 'REJECTED' },
+      });
+      await this.events.emit({
+        type: 'ACTION_REJECTED',
+        actor: 'HUMAN',
+        summary: `Action refusée : ${action.name}`,
+        payload: { actionId: action.id, alertId, name: action.name },
+      });
+    }
+
+    const remaining = await this.prisma.pendingAction.count({
+      where: { alertId, status: 'PENDING' },
+    });
+    if (remaining === 0) {
+      await this.prisma.alert.update({ where: { id: alertId }, data: { status: 'DISMISSED' } });
+    }
+
+    return { alertId, rejected: actions.length };
+  }
+
+  private async executeAction(name: string, args: Record<string, any>) {
+    if (name === 'freeze_cluster') {
+      const customerIds: string[] = args.customerIds ?? [];
+      if (customerIds.length > 0) {
+        await this.prisma.customer.updateMany({
+          where: { id: { in: customerIds } },
+          data: { status: 'FROZEN' },
+        });
+        const openTxs = await this.prisma.transaction.findMany({
+          where: { customerId: { in: customerIds }, status: { in: ['PENDING', 'HELD'] } },
+        });
+        for (const tx of openTxs) {
+          await this.prisma.transaction.update({
+            where: { id: tx.id },
+            data: { status: 'BLOCKED', resolvedAt: new Date() },
+          });
+          await this.events.emit({
+            type: 'TX_BLOCKED',
+            actor: 'HUMAN',
+            summary: `Retrait bloqué (${tx.amount} $) suite au gel du groupe`,
+            payload: { txId: tx.id, customerId: tx.customerId, amount: tx.amount },
+          });
+        }
+        await this.events.emit({
+          type: 'CLUSTER_FROZEN',
+          actor: 'HUMAN',
+          summary: `Groupe de ${customerIds.length} comptes gelé`,
+          payload: { customerIds, reason: args.reason },
+        });
+      }
+      return;
+    }
+
+    if (name === 'suspend_agent_float') {
+      const code = args.code as string;
+      if (code) {
+        await this.prisma.fieldAgent.update({
+          where: { code },
+          data: { status: 'SUSPENDED' },
+        });
+        await this.events.emit({
+          type: 'AGENT_FLOAT_SUSPENDED',
+          actor: 'HUMAN',
+          summary: `Float de l'agent ${code} suspendu`,
+          payload: { code, reason: args.reason },
+        });
+      }
+      return;
+    }
+
+    if (name === 'activate_rule' && args.ruleId) {
+      await this.rules.activate(args.ruleId);
+    }
   }
 }

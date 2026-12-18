@@ -1,99 +1,42 @@
-# MOKENGELI — le bouclier agentique qui démantèle les réseaux de mules d'illicocash
+# Hackathon
+## MOKENGELI — module Bleu/Vert (ajout de l'équipe Bleu + Gardien)
 
-Prototype de **SIMULATION** pour le hackathon Rawbank–UPC. Données 100 % fictives. Ce n'est pas l'application illicocash.
-Spécification : `MOKENGELI_SPEC_v2.pdf` (v2, scénario unique : réseau de mules).
+> **SIMULATION** : données fictives, prototype du hackathon Rawbank–UPC. Ce n'est pas l'application illicocash.
 
-## Démarrer (Node 20+)
+Le backend est **celui de `main`** (`apps/api`, NestJS 10, Prisma 5, port 3001), inchangé dans son fonctionnement.
+Le module `apps/api/src/bleu-vert/` s'y ajoute **sans modifier ses services** : il écoute le flux d'événements
+(`EventsService`) et ajoute ses propres routes sous `/bv/*`.
 
-**Sous Windows : double-cliquez sur `demarrer.bat`.** Il installe, prépare la base, lance l'API et le dashboard, puis ouvre le navigateur sur http://localhost:5173.
-Connexion de démo : identifiant `ingenieur` (ou `analyste`), mot de passe `mokengeli`.
+| Ajout | Où |
+|---|---|
+| Niveaux de gravité 1/2/3 (1 : l'IA agit seule, annulable ; 2 : seule après 60 s sans décision ; 3 : un ingénieur décide), playbooks issus d'une politique importée (PDF/TXT/MD), journal des actions et annulation | `bleu-vert/policy-engine.service.ts`, `actions.service.ts`, `policy.service.ts` |
+| Gardien : empreinte d'appareil (téléphone partagé ou émulé), réputation du bénéficiaire, « Est-ce une arnaque ? » après un appel, plafond 24 h vers les nouveaux bénéficiaires | `bleu-vert/protection.service.ts` |
+| Scores de comptes, rapport d'incident (.md), copilote ingénieur, connexion de démo | `profiles.service.ts`, `report.service.ts`, `copilot.service.ts`, `auth.ts` |
+| Données de démo chargées au démarrage (base vide) : données de l'équipe + 40 clients, 8 agents, 5 incidents passés | `seed-bleu-vert.ts`, `seed-history.ts` |
+| 4 attaques Rouges qui visent ces défenses, sur le même moteur que l'agent Rouge de l'équipe (`RunCtx`, `backend-adapter`) | `apps/api/src/red/defense/` — `POST /red/defense/run { attack, shield }` |
 
-À la main :
+Schéma Prisma : colonnes optionnelles ajoutées (`Alert.severity/escalated/playbooks`, `PendingAction.level/autoAt/playbookId/decidedBy`,
+`Notification.title`) et trois tables nouvelles (`Policy`, `Playbook`, `ActionLog`). `packages/shared` n'est pas modifié.
 
-```bash
+Interface générée en attendant le front de l'équipe : `apps/web` (console type XDR + téléphone de démonstration), branchée sur le port 3001.
+
+### Lancer (Windows)
+Double-cliquer `demarrer.bat`, puis se connecter avec `ingenieur` / `mokengeli` sur http://localhost:5173.
+
+### Lancer (ligne de commande)
+```
 npm install
-cp apps/api/.env.example apps/api/.env      # puis renseigner LLM_API_KEY (facultatif)
-npm run setup                               # crée la base SQLite et charge les données de test
-npm run dev:api                             # API sur http://localhost:3000
-npm run dev:web                             # dashboard sur http://localhost:5173 (2e terminal)
+cp apps/api/.env.example apps/api/.env
+npm run prisma:push
+npm run dev:api      # http://localhost:3001 (la base se remplit seule au premier démarrage)
+npm run dev:web      # http://localhost:5173
+npm test             # tests de l'équipe + tests Bleu/Vert
 ```
 
-Sous Windows (PowerShell) : `copy apps\api\.env.example apps\api\.env`.
-
-Sans clé LLM, tout fonctionne : l'agent Bleu, le Gardien et la boucle d'apprentissage utilisent leurs fallbacks déterministes.
-Avec une clé Claude (`LLM_PROVIDER=anthropic`, modèle par défaut `claude-opus-5-5`) ou Ollama en local
-(`LLM_PROVIDER=ollama`, `LLM_MODEL=qwen2.5:7b`, `LLM_BASE_URL=http://localhost:11434/v1`), l'agent Bleu raisonne avec ses 10 outils.
-L'interrupteur « LLM » du dashboard coupe le LLM en direct.
-
-## Déroulé de la démo (spec §16)
-
-1. **Bouclier OFF** → « Scénario de base » : le réseau se dessine, 1 300 $ sortent en cash.
-2. **Remettre à zéro**, **Bouclier ON** → « Scénario de base » : au 1er retrait (score 80), le réseau de 5 comptes passe au rouge,
-   l'agent Bleu explique, le téléphone d'AG-007 affiche « Ne remettez pas l'argent », les victimes sont prévenues.
-   Cliquer **Valider** sur le gel et la suspension du float.
-3. « Variante d'évasion » : elle passe. L'agent Bleu propose la règle L1 (backtest 6/6, 0 % de faux positifs). Cliquer **Activer**.
-4. Rejouer « Variante d'évasion » : bloquée.
-
-### Politique de sécurité, niveaux de gravité et annulation (agents Bleu + Gardien)
-
-Le dashboard a 5 vues : **Surveillance**, **Alertes ingénieurs**, **Politique & playbooks**, **Profils de comportement**, **Journal des actions**.
-
-1. Après le scénario de base (bouclier ON), ouvrir **Alertes ingénieurs** : l'alerte est de **niveau 3**, relayée aux ingénieurs.
-   - Niveau 1 : le compte de Sarah (re-lié à un nouveau téléphone) est déjà gelé par l'IA, avec un bouton **Annuler**.
-   - Niveau 2 : le gel du compte de Jonathan part seul dans 60 s (compte à rebours) sauf si un ingénieur clique **Empêcher**.
-   - Niveau 3 : le gel du réseau et la suspension d'AG-007 attendent **Valider** / **Refuser**.
-2. Cliquer **Annuler** sur le gel de Sarah, donner un motif : elle est dégelée, son retrait revient en attente.
-3. **Politique & playbooks** : déposer `docs/politique-securite-v2.pdf`. Sans clé LLM, le traducteur sans IA propose 4 playbooks,
-   signale les 2 règles déjà couvertes et les passages sans seuil. Relire, régler le niveau (N1/N2/N3), **Activer**.
-4. **Profils de comportement** : chaque compte comparé à sa propre habitude (indice d'écart 0 à 100).
-
-Le délai du niveau 2 se règle dans `apps/api/src/demo.config.ts` (`level2DelaySec`) ou avec la variable `LEVEL2_DELAY_SEC`.
-
-## Console XDR (onglet « Incidents »)
-Liste d’incidents à gauche (score, gravité H/M/L, statut, responsable), enquête à droite : étapes de la fraude, chronologie, signaux, sources, comptes, agents, graphe du réseau, artefacts et exécutions. Le téléphone de démonstration à droite remplace les deux anciens : choisissez qui le tient (client ou agent de terrain), puis Accueil, Envoyer ou Messages.
-
-La base de test contient un historique fictif (40 clients de plus, 8 agents, 5 incidents passés). Pour le retrouver après un essai : bouton « Remettre à zéro ». Pour une base minimale : `SEED_HISTORY=false` dans `apps/api/.env`.
-
-## Les six protections (onglet « Labo Guardian »)
-1. Bouclier ON. Onglet **Labo Guardian** : expéditeur, bénéficiaire, 250 $, case « sort d’un appel » cochée, **Envoyer** : le téléphone à droite affiche « Est-ce une arnaque ? ». Répondez.
-2. Activez **Délai de sécurité**, décochez l’appel, renvoyez 250 $ : transfert plafonné, 100 $ maximum vers un nouveau bénéficiaire.
-3. La carte **Réputation** montre le score du bénéficiaire (lancez d’abord le scénario de base pour voir une mule).
-4. **Ouvrir un compte** avec « Émulateur » ou « Même téléphone que l’expéditeur » : alerte appareil de niveau 2.
-5. Onglet **Alertes ingénieurs**, bouton **Rapport d’incident** : fiche pour la conformité, à copier ou télécharger.
-6. Bouton **Copilote** en bas à droite, sur tous les écrans : « Pourquoi Sarah est-elle bloquée ? ».
-
-## Base de test et base de présentation
-
-On travaille sur une **base de test** : un fichier SQLite local (`apps/api/prisma/dev.db`), données fictives,
-recréé à chaque `npm run setup` (donc à chaque lancement de `demarrer.bat`). Le bandeau du haut affiche « BASE TEST ».
-
-Pour passer plus tard à la base de présentation :
-1. Si c'est un autre fichier SQLite : dans `apps/api/.env`, changer `DATABASE_URL="file:./presentation.db"` et `DB_LABEL=PRÉSENTATION`.
-2. Si c'est PostgreSQL ou MySQL : changer aussi `provider = "sqlite"` dans `apps/api/prisma/schema.prisma` (`postgresql` ou `mysql`),
-   puis `DATABASE_URL="postgresql://utilisateur:motdepasse@hote:5432/base"`.
-3. `npm run setup` crée les tables. **Attention : `setup` recharge les données de démo**. Sur une vraie base, lancer seulement
-   `npm run db:push -w apps/api`, et ne pas utiliser `demarrer.bat` (il remet tout à zéro).
-
-## Tests
-
-```bash
-npm test      # 12 tests : les 8 de la spec §17 + niveaux 1/2/3, annulation, import de politique (texte et PDF), LLM coupé
-```
-
-## Structure
-
-```
-packages/shared/      contrat commun (événements, règles) — à modifier seulement avec l'accord des 5 membres
-apps/api/             NestJS + Prisma/SQLite
-  src/demo.config.ts  LE fichier de réglage : poids, seuils, délais, règle apprise par défaut
-  src/illico/         faux illicocash : comptes, re-liaison, transferts, retraits, bouclier
-  src/risk/           métriques M3–M9 + score (déterministe)
-  src/graph/          groupes de comptes liés (union-find) + GET /graph
-  src/blue/           agent Bleu : 10 outils, boucle LLM, fallback, apprentissage
-  src/guardian/       téléphones : agent de terrain, victimes, comptes prêtés (SMS pour Sarah)
-  src/red/            agent Rouge : scénario de base + variante
-  src/llm/            client LLM (Claude ou Ollama), timeout
-apps/web/             React + Vite + Tailwind + react-flow
-```
-
-Choix et écarts par rapport à la spec : voir `DECISIONS.md`.
+### Attaques Rouges ajoutées
+| Attaque | Défense visée | Bouclier OFF | Bouclier ON |
+|---|---|---|---|
+| `DEVICE_FARM` : 4 comptes ouverts sur un téléphone émulé | empreinte d'appareil (gel niveau 1, annulable) | 800 $ sortis | 0 $ |
+| `SOCIAL_ENGINEERING` : faux agent Rawbank, la victime envoie juste après l'appel | « Est-ce une arnaque ? » | 900 $ partis | 300 $ (la victime qui confirme) |
+| `COOLING_BYPASS` : compte volé vidé en petits montants vers 3 mules | plafond 24 h sur l'ensemble des nouveaux bénéficiaires | 735 $ | 95 $ (sous le plafond) |
+| `MULE_REPUTATION` : mule déjà signalée, nouvelles victimes | réputation du bénéficiaire | 600 $ | 0 $ |

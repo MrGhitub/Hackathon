@@ -1,6 +1,11 @@
 import type { GraphEdge, GraphNode, MkEvent } from '@mokengeli/shared';
 
-export const API_URL = (import.meta.env.VITE_API_URL as string | undefined) ?? 'http://localhost:3000';
+export const API_URL = (import.meta.env.VITE_API_URL as string | undefined) ?? 'http://localhost:3001';
+
+// Backend = celui de l'équipe (main, port 3001). Ses routes sont utilisées telles quelles (/graph, /events, /stream, /red/run,
+// /illico/*, /demo/shield, /demo/llm, /rules/:id/activate) ; les ajouts Bleu/Vert sont sous /bv/*.
+// /red/run attend la fin du scénario : on mémorise ici qu'un scénario tourne pour l'afficher.
+let redRunning: { runId: string; variant: string } | null = null;
 
 export interface User { username: string; name: string; role: string }
 export const session = {
@@ -52,50 +57,66 @@ export interface Reputation { score: number; newSenders: number; reasons: { labe
 export interface TransferResult { status: 'COMPLETED' | 'HELD' | 'BLOCKED' | 'CAPPED' | 'CONFIRM_REQUIRED'; txId: string; reason?: string; allowed?: number; notificationId?: string; reputation?: Reputation }
 export interface Report { alertId: string; markdown: string; mode: 'IA' | 'SANS_IA'; filename: string }
 
+export type DefenseAttack = 'DEVICE_FARM' | 'SOCIAL_ENGINEERING' | 'COOLING_BYPASS' | 'MULE_REPUTATION';
+export interface DefenseResult { runId: string; attack: DefenseAttack; label: string; shield: boolean; cooling: boolean;
+  attempts: { label: string; amount: number; outcome: 'PASSED' | 'STOPPED'; detail: string }[];
+  passedCount: number; passedAmount: number; stoppedCount: number; stoppedAmount: number; detections: string[] }
+export interface RedResult { runId: string; scenario: string; completedCashouts: number; stoppedCashouts: number; missedAmount: number; stoppedAmount: number;
+  passedFraudsAmount: number; proposedRuleId?: string; variantSource?: string }
+
 export const api = {
-  health: () => call<{ ok: boolean; scenario: { runId: string; variant: string } | null }>('/health'),
-  metrics: () => call<Metrics>('/metrics'),
+  health: async () => ({ ...(await call<{ ok: boolean }>('/bv/health')), scenario: redRunning }),
+  metrics: () => call<Metrics>('/bv/metrics'),
   graph: () => call<{ nodes: GraphNode[]; edges: GraphEdge[] }>('/graph'),
-  alerts: () => call<Alert[]>('/alerts'),
-  rules: () => call<Rule[]>('/rules'),
+  alerts: () => call<Alert[]>('/bv/alerts'),
+  rules: () => call<Rule[]>('/bv/rules'),
   events: () => call<MkEvent[]>('/events'),
-  notifications: () => call<Notification[]>('/guardian/notifications'),
-  approve: (alertId: string, actionId: string) => post(`/alerts/${alertId}/approve`, { actionId }),
-  reject: (alertId: string, actionId: string) => post(`/alerts/${alertId}/reject`, { actionId }),
+  notifications: () => call<Notification[]>('/bv/notifications'),
+  approve: (alertId: string, actionId: string) => post(`/bv/alerts/${alertId}/approve`, { actionId }),
+  reject: (alertId: string, actionId: string) => post(`/bv/alerts/${alertId}/reject`, { actionId }),
   activateRule: (id: string) => post(`/rules/${id}/activate`),
-  run: (variant: 'BASE' | 'EVASION', shield: boolean) => post('/red/run', { variant, shield }),
-  reset: () => post('/demo/reset'),
+  run: async (variant: 'BASE' | 'EVASION', shield: boolean) => {
+    redRunning = { runId: '', variant };
+    try { return await post<RedResult>('/red/run', { variant, shield, stepDelayMs: 700 }); } finally { redRunning = null; }
+  },
+  /** Attaques Rouges ajoutées, qui visent les défenses Bleu/Vert. */
+  attacks: () => call<{ id: DefenseAttack; label: string }[]>('/red/defense'),
+  attack: async (attack: DefenseAttack, shield: boolean) => {
+    redRunning = { runId: '', variant: attack };
+    try { return await post<DefenseResult>('/red/defense/run', { attack, shield, stepDelayMs: 500 }); } finally { redRunning = null; }
+  },
+  reset: () => post('/bv/reset'),
   shield: (enabled: boolean) => post('/demo/shield', { enabled }),
   llm: (enabled: boolean) => post('/demo/llm', { enabled }),
-  fieldAgentRespond: (notificationId: string, answer: string) => post('/guardian/field-agent/respond', { notificationId, answer }),
-  customerRespond: (notificationId: string, answer: string) => post('/guardian/customer/respond', { notificationId, answer }),
-  resolveAlert: (id: string) => post(`/alerts/${id}/resolve`),
-  actions: () => call<ActionLog[]>('/actions'),
-  rollback: (id: string, note?: string) => post<{ ok: boolean; summary: string }>(`/actions/${id}/rollback`, { note }),
-  policies: () => call<Policy[]>('/policies'),
-  playbooks: () => call<Playbook[]>('/playbooks'),
-  playbookStatus: (id: string, on: boolean) => post(`/playbooks/${id}/${on ? 'activate' : 'disable'}`),
-  playbookSeverity: (id: string, severity: number) => post(`/playbooks/${id}/severity`, { severity }),
-  removePolicy: (policyId: string) => call(`/policies/${policyId}`, { method: 'DELETE' }),
-  activateAll: (policyId: string) => post(`/policies/${policyId}/activate-all`),
+  fieldAgentRespond: (notificationId: string, answer: string) => post('/bv/guardian/field-agent/respond', { notificationId, answer }),
+  customerRespond: (notificationId: string, answer: string) => post('/bv/guardian/customer/respond', { notificationId, answer }),
+  resolveAlert: (id: string) => post(`/bv/alerts/${id}/resolve`),
+  actions: () => call<ActionLog[]>('/bv/actions'),
+  rollback: (id: string, note?: string) => post<{ ok: boolean; summary: string }>(`/bv/actions/${id}/rollback`, { note }),
+  policies: () => call<Policy[]>('/bv/policies'),
+  playbooks: () => call<Playbook[]>('/bv/playbooks'),
+  playbookStatus: (id: string, on: boolean) => post(`/bv/playbooks/${id}/${on ? 'activate' : 'disable'}`),
+  playbookSeverity: (id: string, severity: number) => post(`/bv/playbooks/${id}/severity`, { severity }),
+  removePolicy: (policyId: string) => call(`/bv/policies/${policyId}`, { method: 'DELETE' }),
+  activateAll: (policyId: string) => post(`/bv/policies/${policyId}/activate-all`),
   uploadPolicy: async (input: { file?: File; text?: string; name?: string }): Promise<UploadResult> => {
-    if (!input.file) return post<UploadResult>('/policies', { text: input.text, name: input.name });
+    if (!input.file) return post<UploadResult>('/bv/policies', { text: input.text, name: input.name });
     const fd = new FormData();
     fd.append('file', input.file);
     if (input.name) fd.append('name', input.name);
-    const res = await fetch(`${API_URL}/policies`, { method: 'POST', body: fd });
+    const res = await fetch(`${API_URL}/bv/policies`, { method: 'POST', body: fd });
     if (!res.ok) throw new Error((await res.json().catch(() => ({}))).message ?? `HTTP ${res.status}`);
     return res.json();
   },
-  login: (username: string, password: string) => post<{ token: string; user: User }>('/auth/login', { username, password }),
-  me: () => call<User>('/auth/me'),
-  logout: () => post('/auth/logout'),
-  transfer: (b: { fromCustomerId: string; toPhone: string; amount: number; callEndedMinutesAgo?: number | null }) => post<TransferResult>('/illico/transfers', b),
+  login: (username: string, password: string) => post<{ token: string; user: User }>('/bv/auth/login', { username, password }),
+  me: () => call<User>('/bv/auth/me'),
+  logout: () => post('/bv/auth/logout'),
+  transfer: (b: { fromCustomerId: string; toPhone: string; amount: number; callEndedMinutesAgo?: number | null }) => post<TransferResult>('/bv/transfers', b),
   createAccount: (b: { name: string; phone: string; deviceId: string }) => post<{ id: string; name: string }>('/illico/accounts', b),
-  reputation: (phone: string) => call<Reputation & { phone: string; name: string }>(`/illico/beneficiaries/${encodeURIComponent(phone)}`),
-  cooling: (enabled: boolean) => post<{ cooling: boolean }>('/demo/cooling', { enabled }),
-  report: (alertId: string) => call<Report>(`/alerts/${alertId}/report`),
-  copilot: (question: string) => post<{ answer: string; mode: 'IA' | 'SANS_IA' }>('/copilot', { question }),
-  profiles: () => call<ProfileRow[]>('/profiles'),
-  profile: (id: string) => call<Profile>(`/profiles/${id}`),
+  reputation: (phone: string) => call<Reputation & { phone: string; name: string }>(`/bv/beneficiaries/${encodeURIComponent(phone)}`),
+  cooling: (enabled: boolean) => post<{ cooling: boolean }>('/bv/cooling', { enabled }),
+  report: (alertId: string) => call<Report>(`/bv/alerts/${alertId}/report`),
+  copilot: (question: string) => post<{ answer: string; mode: 'IA' | 'SANS_IA' }>('/bv/copilot', { question }),
+  profiles: () => call<ProfileRow[]>('/bv/profiles'),
+  profile: (id: string) => call<Profile>(`/bv/profiles/${id}`),
 };

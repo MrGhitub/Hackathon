@@ -1,103 +1,390 @@
 import { Injectable } from '@nestjs/common';
-import type { GraphEdge, GraphNode } from '@mokengeli/shared';
-import { PrismaService } from '../prisma.service';
-import { RiskService } from '../risk/risk.service';
-import { DEMO } from '../demo.config';
-import { parse } from '../util';
+import { GraphEdge, GraphNode } from '@mokengeli/shared';
+import { PrismaService } from '../prisma/prisma.service';
+
+const HOUR_MS = 3600 * 1000;
 
 @Injectable()
 export class GraphService {
-  constructor(private prisma: PrismaService, private risk: RiskService) {}
+  constructor(private readonly prisma: PrismaService) {}
+
+  buildClusters(accounts: { id: string }[], links: [string, string][]): Map<string, string[]> {
+    const parent = new Map(accounts.map((a) => [a.id, a.id]));
+    const find = (x: string): string => {
+      if (!parent.has(x)) parent.set(x, x);
+      if (parent.get(x) === x) return x;
+      const root = find(parent.get(x)!);
+      parent.set(x, root);
+      return root;
+    };
+
+    for (const [a, b] of links) {
+      const ra = find(a);
+      const rb = find(b);
+      if (ra !== rb) parent.set(ra, rb);
+    }
+
+    const groups = new Map<string, string[]>();
+    for (const a of accounts) {
+      const r = find(a.id);
+      groups.set(r, [...(groups.get(r) ?? []), a.id]);
+    }
+    return groups;
+  }
+
+  async isSyncCashoutLinkingEnabled(): Promise<boolean> {
+    const learnedRules = await this.prisma.rule.findMany({
+      where: { active: true, source: 'LEARNED' },
+    });
+    return learnedRules.some((r) => r.definition.includes('sync_cashout_accounts_2h'));
+  }
+
+  async computeClusters(referenceTime = new Date()): Promise<{
+    clusters: Map<string, string[]>;
+    customerCluster: Map<string, string[]>;
+    syncCashoutPeers: Map<string, Set<string>>;
+  }> {
+    const refMs = referenceTime.getTime();
+    const dayAgo = new Date(refMs - 24 * HOUR_MS);
+    const linkOnSyncCashout = await this.isSyncCashoutLinkingEnabled();
+
+    const customers = await this.prisma.customer.findMany({
+      include: { devices: { orderBy: { firstSeen: 'asc' } } },
+    });
+
+    const transfers = await this.prisma.transaction.findMany({
+      where: {
+        type: 'TRANSFER',
+        status: { not: 'BLOCKED' },
+        createdAt: { lte: referenceTime },
+      },
+      orderBy: { createdAt: 'asc' },
+    });
+
+    const customerMap = new Map(customers.map((c) => [c.id, c]));
+    const isRecent = (id: string): boolean => {
+      const c = customerMap.get(id);
+      if (!c) return false;
+      return (refMs - c.createdAt.getTime()) / HOUR_MS < 168;
+    };
+
+    const isRecentlyRebound = (id: string): boolean => {
+      const c = customerMap.get(id);
+      if (!c) return false;
+      const ageHours = (refMs - c.createdAt.getTime()) / HOUR_MS;
+      if (ageHours < 720 || c.devices.length < 2) return false;
+      const active = c.devices.find((d) => d.active);
+      if (!active) return false;
+      return (refMs - active.firstSeen.getTime()) / HOUR_MS < 48;
+    };
+
+    const inflow24h = new Map<string, number>();
+    const receivedFromRecent = new Set<string>();
+    for (const tx of transfers) {
+      if (!tx.toCustomerId) continue;
+      if (tx.createdAt >= dayAgo) {
+        inflow24h.set(tx.toCustomerId, (inflow24h.get(tx.toCustomerId) ?? 0) + tx.amount);
+      }
+      if (isRecent(tx.customerId)) {
+        receivedFromRecent.add(tx.toCustomerId);
+      }
+    }
+
+    const isAnomalousOld = (id: string): boolean => {
+      const c = customerMap.get(id);
+      if (!c) return false;
+      const inflow = inflow24h.get(id) ?? 0;
+      const ratio = c.avgInflow > 0 ? inflow / c.avgInflow : 0;
+      return isRecentlyRebound(id) || ratio >= 5 || receivedFromRecent.has(id);
+    };
+
+    const links: [string, string][] = [];
+    for (const tx of transfers) {
+      if (!tx.toCustomerId) continue;
+      const from = tx.customerId;
+      const to = tx.toCustomerId;
+
+      if (isRecent(from)) {
+        links.push([from, to]);
+      } else if (isAnomalousOld(from) && (isRecent(to) || isAnomalousOld(to))) {
+        links.push([from, to]);
+      }
+    }
+
+    const syncCashoutPeers = new Map<string, Set<string>>();
+    if (linkOnSyncCashout) {
+      const cashouts = await this.prisma.transaction.findMany({
+        where: {
+          type: 'CASHOUT',
+          status: { not: 'BLOCKED' },
+          createdAt: {
+            gte: new Date(refMs - 2 * HOUR_MS),
+            lte: new Date(refMs + 2 * HOUR_MS),
+          },
+        },
+      });
+
+      const agents = await this.prisma.fieldAgent.findMany();
+      const agentZone = new Map(agents.map((a) => [a.code, a.zone]));
+
+      // Check which customers have never-seen-before senders within 24h before their cashout
+      const byZone: Map<string, { customerId: string; createdAt: Date }[]> = new Map();
+      for (const co of cashouts) {
+        if (!co.agentCode) continue;
+        const zone = agentZone.get(co.agentCode);
+        if (!zone) continue;
+        const c = customerMap.get(co.customerId);
+        if (!c) continue;
+
+        const coMs = co.createdAt.getTime();
+        const ageAtCo = (coMs - c.createdAt.getTime()) / HOUR_MS;
+        const qualifyingProfile = ageAtCo < 168 || isRecentlyRebound(co.customerId) || isAnomalousOld(co.customerId);
+        if (!qualifyingProfile) continue;
+
+        const hasUnseenSender = this.hasUnseenSenderInWindow(co.customerId, co.createdAt, transfers);
+        if (!hasUnseenSender) continue;
+
+        const arr = byZone.get(zone) ?? [];
+        arr.push({ customerId: co.customerId, createdAt: co.createdAt });
+        byZone.set(zone, arr);
+      }
+
+      for (const entries of byZone.values()) {
+        for (let i = 0; i < entries.length; i++) {
+          for (let j = i + 1; j < entries.length; j++) {
+            if (entries[i].customerId === entries[j].customerId) continue;
+            if (Math.abs(entries[i].createdAt.getTime() - entries[j].createdAt.getTime()) <= 2 * HOUR_MS) {
+              links.push([entries[i].customerId, entries[j].customerId]);
+              if (!syncCashoutPeers.has(entries[i].customerId)) syncCashoutPeers.set(entries[i].customerId, new Set());
+              if (!syncCashoutPeers.has(entries[j].customerId)) syncCashoutPeers.set(entries[j].customerId, new Set());
+              syncCashoutPeers.get(entries[i].customerId)!.add(entries[j].customerId);
+              syncCashoutPeers.get(entries[j].customerId)!.add(entries[i].customerId);
+            }
+          }
+        }
+      }
+    }
+
+    const clusters = this.buildClusters(customers, links);
+    const customerCluster = new Map<string, string[]>();
+    for (const members of clusters.values()) {
+      for (const memberId of members) {
+        customerCluster.set(memberId, members);
+      }
+    }
+
+    return { clusters, customerCluster, syncCashoutPeers };
+  }
+
+  hasUnseenSenderInWindow(
+    customerId: string,
+    cashoutTime: Date,
+    transfers: { customerId: string; toCustomerId: string | null; createdAt: Date }[],
+  ): boolean {
+    const windowStart = cashoutTime.getTime() - 24 * HOUR_MS;
+    const recentSenders = new Set<string>();
+    const olderSenders = new Set<string>();
+
+    for (const tx of transfers) {
+      if (tx.toCustomerId !== customerId) continue;
+      const tMs = tx.createdAt.getTime();
+      if (tMs > cashoutTime.getTime()) continue;
+      if (tMs >= windowStart) {
+        recentSenders.add(tx.customerId);
+      } else {
+        olderSenders.add(tx.customerId);
+      }
+    }
+
+    for (const s of recentSenders) {
+      if (!olderSenders.has(s)) return true;
+    }
+    return false;
+  }
 
   async clusterOf(customerId: string): Promise<string[]> {
-    const snap = await this.risk.snapshot();
-    return snap.clusterOf(customerId, new Date(), await this.risk.linkOnSyncCashout());
+    const { customerCluster } = await this.computeClusters();
+    return customerCluster.get(customerId) ?? [customerId];
   }
 
-  /** Victimes en amont : expéditeurs (non suspects) qui ont envoyé de l'argent au groupe. */
-  async upstreamVictims(cluster: string[]): Promise<string[]> {
-    const snap = await this.risk.snapshot();
+  async upstreamVictims(clusterIds: string[]): Promise<string[]> {
+    const clusterSet = new Set(clusterIds);
+    const transfers = await this.prisma.transaction.findMany({
+      where: {
+        type: 'TRANSFER',
+        toCustomerId: { in: clusterIds },
+      },
+    });
+    const victims = new Set<string>();
+    for (const tx of transfers) {
+      if (!clusterSet.has(tx.customerId)) {
+        victims.add(tx.customerId);
+      }
+    }
+    return [...victims];
+  }
+
+  async oldAccountsIn(clusterIds: string[]): Promise<string[]> {
+    const cutoff = new Date(Date.now() - 720 * HOUR_MS);
+    const oldAccounts = await this.prisma.customer.findMany({
+      where: {
+        id: { in: clusterIds },
+        createdAt: { lte: cutoff },
+      },
+      select: { id: true },
+    });
+    return oldAccounts.map((a) => a.id);
+  }
+
+  async getGraph(): Promise<{ nodes: GraphNode[]; edges: GraphEdge[] }> {
     const now = new Date();
-    const set = new Set(cluster);
-    const senders = snap.txs.filter((t) => t.type === 'TRANSFER' && t.status === 'COMPLETED' && t.toCustomerId && set.has(t.toCustomerId) && !set.has(t.customerId))
-      .map((t) => t.customerId);
-    return [...new Set(senders)].filter((id) => !snap.suspect(id, now));
-  }
+    const recentCutoff = new Date(now.getTime() - 168 * HOUR_MS);
 
-  async oldAccountsIn(cluster: string[]): Promise<string[]> {
-    const snap = await this.risk.snapshot();
-    const now = new Date();
-    return cluster.filter((id) => snap.ageH(id, now) >= DEMO.oldAccountHours);
-  }
+    const [customers, transactions, alerts, agents] = await Promise.all([
+      this.prisma.customer.findMany({ include: { devices: { orderBy: { firstSeen: 'asc' } } } }),
+      this.prisma.transaction.findMany({ orderBy: { createdAt: 'asc' } }),
+      this.prisma.alert.findMany(),
+      this.prisma.fieldAgent.findMany(),
+    ]);
 
-  async pendingCashoutsOf(cluster: string[]) {
-    return this.prisma.transaction.findMany({ where: { type: 'CASHOUT', customerId: { in: cluster }, status: { in: ['PENDING', 'HELD'] } } });
-  }
+    const { customerCluster } = await this.computeClusters(now);
 
-  async graph(): Promise<{ nodes: GraphNode[]; edges: GraphEdge[] }> {
-    const snap = await this.risk.snapshot();
-    const now = new Date();
-    const openAlerts = await this.prisma.alert.findMany({ where: { status: 'OPEN' } });
-    const flaggedIds = new Set<string>(openAlerts.flatMap((a) => parse<string[]>(a.clusterIds, [])));
-    snap.customers.filter((c) => c.status === 'FROZEN').forEach((c) => flaggedIds.add(c.id));
+    const flaggedCustomers = new Set<string>();
+    const flaggedAgents = new Set<string>();
+    for (const alert of alerts) {
+      try {
+        const ids = JSON.parse(alert.clusterIds) as string[];
+        for (const id of ids) flaggedCustomers.add(id);
+      } catch {
+        // ignore invalid json
+      }
+      if (alert.entityType === 'AGENT') flaggedAgents.add(alert.entityId);
+    }
+    for (const c of customers) {
+      if (c.status === 'FROZEN') flaggedCustomers.add(c.id);
+    }
+    for (const a of agents) {
+      if (a.status === 'SUSPENDED' || a.risk >= 40) flaggedAgents.add(a.code);
+    }
+    for (const tx of transactions) {
+      if (tx.status === 'HELD' || tx.status === 'BLOCKED') {
+        flaggedCustomers.add(tx.customerId);
+        if (tx.agentCode) flaggedAgents.add(tx.agentCode);
+      }
+    }
 
-    const accounts = snap.customers.filter((c) => snap.ageH(c.id, now) < DEMO.recentAccountHours || snap.suspect(c.id, now)
-      || (c.status === 'FROZEN'));
-    const order = (r: string) => (r === 'MULE' ? 0 : r === 'LENT' ? 1 : 2);
-    accounts.sort((a, b) => order(a.role) - order(b.role) || a.name.localeCompare(b.name, 'fr', { numeric: true }));
-    const accIds = new Set(accounts.map((c) => c.id));
+    const includedCustomerIds = new Set<string>();
+    const customerMap = new Map(customers.map((c) => [c.id, c]));
+
+    for (const c of customers) {
+      const cluster = customerCluster.get(c.id) ?? [c.id];
+      const isRebound = c.devices.length > 1;
+      const isRecentAccount = c.createdAt >= recentCutoff;
+      if (isRecentAccount || cluster.length >= 2 || isRebound || flaggedCustomers.has(c.id) || c.role === 'LENT') {
+        includedCustomerIds.add(c.id);
+        for (const m of cluster) includedCustomerIds.add(m);
+      }
+    }
+
+    // Add upstream victims who sent to included accounts
+    const victimIds = new Set<string>();
+    for (const tx of transactions) {
+      if (tx.type === 'TRANSFER' && tx.toCustomerId && includedCustomerIds.has(tx.toCustomerId)) {
+        if (!includedCustomerIds.has(tx.customerId)) {
+          victimIds.add(tx.customerId);
+        }
+      }
+    }
+    for (const v of victimIds) includedCustomerIds.add(v);
+
     const nodes: GraphNode[] = [];
     const edges: GraphEdge[] = [];
-    const kindOf = (role: string): GraphNode['kind'] => (role === 'MULE' ? 'MULE' : role === 'LENT' ? 'LENT' : role === 'VICTIM' ? 'VICTIM' : 'CUSTOMER');
+    const addedNodes = new Set<string>();
+    const addedAgents = new Set<string>();
+    const agentMap = new Map(agents.map((a) => [a.code, a]));
 
-    for (const c of accounts) nodes.push({ id: c.id, kind: kindOf(c.role), label: c.name, flagged: flaggedIds.has(c.id) });
-
-    // transferts entrants / entre comptes du graphe, agrégés par paire
-    const pair = new Map<string, number>();
-    for (const t of snap.txs) {
-      if (t.type !== 'TRANSFER' || t.status !== 'COMPLETED' || !t.toCustomerId || !accIds.has(t.toCustomerId)) continue;
-      const k = `${t.customerId}>${t.toCustomerId}`;
-      pair.set(k, (pair.get(k) ?? 0) + t.amount);
-    }
-    const added = new Set(accIds);
-    for (const [k, amount] of pair) {
-      const [from, to] = k.split('>');
-      if (!added.has(from)) {
-        const c = snap.customer(from)!;
-        nodes.push({ id: c.id, kind: c.role === 'VICTIM' ? 'VICTIM' : 'CUSTOMER', label: c.name, flagged: false });
-        added.add(from);
+    for (const id of includedCustomerIds) {
+      const c = customerMap.get(id);
+      if (!c) continue;
+      let kind: GraphNode['kind'] = 'CUSTOMER';
+      if (victimIds.has(id) || c.role === 'VICTIM') {
+        kind = 'VICTIM';
+      } else if (c.createdAt >= recentCutoff || c.role === 'MULE') {
+        kind = 'MULE';
+      } else if (c.role === 'LENT' || c.devices.length > 1 || (customerCluster.get(id)?.length ?? 1) >= 2) {
+        kind = 'LENT';
       }
-      edges.push({ id: `t:${k}`, source: from, target: to, kind: 'TRANSFER', amount: Math.round(amount) });
-    }
 
-    // téléphones re-liés
-    for (const l of snap.links.filter((l) => l.rebound && l.active && accIds.has(l.customerId))) {
-      const id = `dev:${l.deviceId}`;
-      if (!added.has(id)) { nodes.push({ id, kind: 'DEVICE', label: l.deviceId, flagged: flaggedIds.has(l.customerId) }); added.add(id); }
-      edges.push({ id: `d:${l.id}`, source: id, target: l.customerId, kind: 'USES_DEVICE' });
-    }
+      nodes.push({
+        id: c.id,
+        kind,
+        label: c.name,
+        flagged: flaggedCustomers.has(c.id),
+        status: c.status,
+        phone: c.phone,
+        balance: c.balance,
+      });
+      addedNodes.add(c.id);
 
-    // retraits chez les agents
-    const cash = new Map<string, { amount: number; blocked: boolean }>();
-    for (const t of snap.txs) {
-      // seuls les retraits récents (48 h) : l'historique ancien des comptes prêtés encombrerait le graphe
-      if (t.type !== 'CASHOUT' || !accIds.has(t.customerId) || !t.agentCode || now.getTime() - t.createdAt.getTime() > 48 * 3600_000) continue;
-      const k = `${t.customerId}>${t.agentCode}`;
-      const cur = cash.get(k) ?? { amount: 0, blocked: false };
-      cur.amount += t.amount;
-      if (t.status !== 'COMPLETED') cur.blocked = true;
-      cash.set(k, cur);
-    }
-    for (const [k, v] of cash) {
-      const [cid, code] = k.split('>');
-      const id = `agent:${code}`;
-      if (!added.has(id)) {
-        const a = snap.agent(code)!;
-        nodes.push({ id, kind: 'AGENT', label: `${a.code} ${a.name}`, flagged: a.status === 'SUSPENDED' || a.risk >= DEMO.agentRiskM6 });
-        added.add(id);
+      // Show device nodes for mules, lent, and rebound accounts
+      if (kind === 'MULE' || kind === 'LENT' || c.devices.length > 1) {
+        for (const d of c.devices) {
+          const devNodeId = `device:${d.deviceId}`;
+          if (!addedNodes.has(devNodeId)) {
+            nodes.push({
+              id: devNodeId,
+              kind: 'DEVICE',
+              label: d.deviceId,
+              flagged: flaggedCustomers.has(c.id) && d.active,
+            });
+            addedNodes.add(devNodeId);
+          }
+          edges.push({
+            id: `edge-dev-${d.id}`,
+            source: devNodeId,
+            target: c.id,
+            kind: 'USES_DEVICE',
+            status: d.active ? 'ACTIVE' : 'INACTIVE',
+          });
+        }
       }
-      edges.push({ id: `c:${k}`, source: cid, target: id, kind: 'CASHOUT', amount: Math.round(v.amount), blocked: v.blocked });
     }
+
+    for (const tx of transactions) {
+      if (tx.type === 'TRANSFER' && tx.toCustomerId) {
+        if (includedCustomerIds.has(tx.customerId) && includedCustomerIds.has(tx.toCustomerId)) {
+          edges.push({
+            id: `edge-tx-${tx.id}`,
+            source: tx.customerId,
+            target: tx.toCustomerId,
+            kind: 'TRANSFER',
+            amount: tx.amount,
+            status: tx.status,
+          });
+        }
+      } else if (tx.type === 'CASHOUT' && tx.agentCode && includedCustomerIds.has(tx.customerId)) {
+        const agent = agentMap.get(tx.agentCode);
+        if (agent && !addedAgents.has(agent.code)) {
+          nodes.push({
+            id: agent.code,
+            kind: 'AGENT',
+            label: `${agent.code} ${agent.name.replace('Agent ', '')}`,
+            flagged: flaggedAgents.has(agent.code),
+            status: agent.status,
+          });
+          addedAgents.add(agent.code);
+        }
+        edges.push({
+          id: `edge-co-${tx.id}`,
+          source: tx.customerId,
+          target: tx.agentCode,
+          kind: 'CASHOUT',
+          amount: tx.amount,
+          status: tx.status,
+        });
+      }
+    }
+
     return { nodes, edges };
   }
 }

@@ -1,43 +1,123 @@
 import { Injectable } from '@nestjs/common';
-import { matches, type Features, type RiskResult, type RuleDef } from '@mokengeli/shared';
-import { PrismaService } from '../prisma.service';
-import { DEMO } from '../demo.config';
-import { Snapshot, type TxLike } from './snapshot';
+import {
+  BacktestResult,
+  MetricName,
+  RiskResult,
+  RuleCondition,
+  RuleDefinition,
+  RuleOperator,
+} from '@mokengeli/shared';
+import { PrismaService } from '../prisma/prisma.service';
+import { FeatureMap, FeaturesService } from './features.service';
 
 @Injectable()
 export class RiskService {
-  constructor(private prisma: PrismaService) {}
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly features: FeaturesService,
+  ) {}
 
-  async snapshot(): Promise<Snapshot> {
-    const [customers, links, txs, agents] = await Promise.all([
-      this.prisma.customer.findMany(), this.prisma.deviceLink.findMany(), this.prisma.transaction.findMany(), this.prisma.fieldAgent.findMany(),
-    ]);
-    return new Snapshot(customers, links, txs, agents);
-  }
+  async evaluate(input: { kind: 'CASHOUT'; txId: string }): Promise<RiskResult> {
+    const f = await this.features.compute(input);
+    const rules = await this.prisma.rule.findMany({
+      where: { active: true, NOT: { id: 'M6' } },
+    });
 
-  /** Le graphe « apprend » quand la règle apprise sur les retraits synchronisés est active. */
-  async linkOnSyncCashout(): Promise<boolean> {
-    const n = await this.prisma.rule.count({ where: { active: true, source: 'LEARNED', definition: { contains: 'sync_cashout_accounts_2h' } } });
-    return n > 0;
-  }
+    const reasons = rules
+      .filter((r) => {
+        try {
+          const def = JSON.parse(r.definition) as RuleDefinition;
+          return this.matches(def, f);
+        } catch {
+          return false;
+        }
+      })
+      .map((r) => ({ ruleId: r.id, label: r.label, weight: r.weight }));
 
-  async activeTxRules() {
-    const rules = await this.prisma.rule.findMany({ where: { active: true, NOT: { id: 'M6' } }, orderBy: { id: 'asc' } });
-    return rules.map((r) => ({ ...r, def: JSON.parse(r.definition) as RuleDef }));
-  }
-
-  score(f: Features, rules: { id: string; label: string; weight: number; def: RuleDef }[]): RiskResult {
-    const reasons = rules.filter((r) => matches(r.def, f)).map((r) => ({ ruleId: r.id, label: r.label, weight: r.weight }));
     const score = Math.min(100, reasons.reduce((s, r) => s + r.weight, 0));
-    const { hold, verify } = DEMO.thresholds;
-    return { score, reasons, decision: score >= hold ? 'HOLD' : score >= verify ? 'VERIFY' : 'ALLOW' };
+    const decision: RiskResult['decision'] = score >= 70 ? 'HOLD' : score >= 40 ? 'VERIFY' : 'ALLOW';
+    return { score, reasons, decision };
   }
 
-  /** Évaluation déterministe d'un retrait (< 50 ms sur la base de démo). */
-  async evaluate(tx: TxLike): Promise<RiskResult & { features: Features }> {
-    const snap = await this.snapshot();
-    const link = await this.linkOnSyncCashout();
-    const f = snap.features(tx, new Date(), { linkOnSyncCashout: link });
-    return { ...this.score(f, await this.activeTxRules()), features: f };
+  matches(def: RuleDefinition, f: FeatureMap): boolean {
+    if (Array.isArray(def.when)) {
+      for (const cond of def.when) {
+        const parsed = typeof cond === 'string' ? this.parseConditionString(cond) : cond;
+        if (!parsed || !this.evalCondition(parsed, f)) return false;
+      }
+    }
+    return this.evalCondition({ metric: def.metric, op: def.op, value: def.value }, f);
+  }
+
+  private parseConditionString(expr: string): RuleCondition | null {
+    const match = expr.trim().match(/^([a-z0-9_]+)\s*(>=|<=|==|!=|>|<)\s*(-?\d+(?:\.\d+)?)$/i);
+    if (!match) return null;
+    return {
+      metric: match[1] as MetricName,
+      op: match[2] as RuleOperator,
+      value: Number(match[3]),
+    };
+  }
+
+  private evalCondition(cond: RuleCondition, f: FeatureMap): boolean {
+    const val = f[cond.metric];
+    if (val === undefined || Number.isNaN(val)) return false;
+    switch (cond.op) {
+      case '>=':
+        return val >= cond.value;
+      case '>':
+        return val > cond.value;
+      case '<=':
+        return val <= cond.value;
+      case '<':
+        return val < cond.value;
+      case '==':
+        return val === cond.value;
+      case '!=':
+        return val !== cond.value;
+      default:
+        return false;
+    }
+  }
+
+  async backtestRule(definition: RuleDefinition): Promise<BacktestResult> {
+    const missedFraudCashouts = await this.prisma.transaction.findMany({
+      where: { type: 'CASHOUT', isFraud: true, status: 'COMPLETED' },
+      orderBy: { createdAt: 'asc' },
+    });
+
+    const targetFraud =
+      missedFraudCashouts.length > 0
+        ? missedFraudCashouts
+        : await this.prisma.transaction.findMany({ where: { type: 'CASHOUT', isFraud: true } });
+
+    const normalCashouts = await this.prisma.transaction.findMany({
+      where: { type: 'CASHOUT', isFraud: false },
+    });
+
+    let fraudCaught = 0;
+    for (const tx of targetFraud) {
+      const f = await this.features.compute({ kind: 'CASHOUT', txId: tx.id });
+      if (this.matches(definition, f)) fraudCaught++;
+    }
+
+    let falsePositives = 0;
+    for (const tx of normalCashouts) {
+      const f = await this.features.compute({ kind: 'CASHOUT', txId: tx.id });
+      if (this.matches(definition, f)) falsePositives++;
+    }
+
+    const totalFraud = targetFraud.length;
+    const totalNormal = normalCashouts.length;
+    const falsePositiveRate = totalNormal > 0 ? falsePositives / totalNormal : 0;
+
+    return {
+      fraudCaught,
+      totalFraud,
+      falsePositives,
+      totalNormal,
+      falsePositiveRate,
+      passed: (totalFraud === 0 || fraudCaught > 0) && falsePositiveRate < 0.05,
+    };
   }
 }

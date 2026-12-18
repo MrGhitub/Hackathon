@@ -1,5 +1,22 @@
 # Décisions — MOKENGELI v2
 
+## État actuel (18/12, soir) : backend de `main` + module Bleu/Vert
+Le backend est celui de l'équipe (`main`, NestJS 10 / Prisma 5, port 3001). Nos ajouts sont dans `apps/api/src/bleu-vert/` et
+`apps/api/src/red/defense/` ; aucun service de l'équipe n'est modifié. Seuls fichiers de l'équipe touchés (ajouts uniquement) :
+`app.module.ts` (2 modules importés), `schema.prisma` (colonnes optionnelles + 3 tables), `apps/api/package.json` (`pdf-parse`),
+`package.json` racine (`apps/web` dans les workspaces). `packages/shared` n'est pas modifié : nos types (métriques de comportement,
+playbooks) sont dans `bleu-vert/contract.ts`, et nos types d'événements (ACTION_EXECUTED, DEVICE_FLAGGED…) passent dans le flux sans être ajoutés à l'union.
+
+Comment le module se branche :
+- après chaque décision de l'agent Bleu de l'équipe (événement BLUE_DECISION), il applique les playbooks actifs et fixe la gravité de l'alerte ;
+  les demandes créées par l'agent de l'équipe prennent ce niveau (3 : un ingénieur décide ; 2 : exécutée seule après le délai ; 1 : tout de suite, annulable) ;
+- une demande validée par la route de l'équipe (`POST /alerts/:id/approve`) est aussi journalisée pour pouvoir être annulée ;
+- à chaque ouverture de compte ou re-liaison, l'empreinte d'appareil est vérifiée (bouclier ON) ; un émulateur gèle les comptes (niveau 1, annulable), un vrai téléphone partagé au niveau 2 ;
+- le transfert protégé (`POST /bv/transfers`) applique les contrôles du Gardien puis appelle `IllicoService.transfer` de l'équipe ;
+- le plafond 24 h porte sur l'ensemble des nouveaux bénéficiaires (un plafond par bénéficiaire se contournait en dispersant sur plusieurs mules : attaque COOLING_BYPASS).
+
+Les sections plus bas décrivent les choix faits sur notre première version du backend ; ils restent valables pour les fonctions reprises dans le module.
+
 Chaque écart par rapport à la spec v2 est listé ici. Les points marqués **[contrat]** touchent `packages/shared` ou les endpoints figés : à valider par les 5 membres.
 
 ## Corrections de la spec
@@ -83,17 +100,11 @@ les autres endpoints ne vérifient pas encore le jeton (sinon le Rouge et les te
 
 Changements du contrat partagé (à valider par l'équipe) : métriques `device_shared_accounts`, `emulator_device` ; événements `DEVICE_FLAGGED`, `SCAM_CHECK_SENT`, `TRANSFER_CAPPED`, `INCIDENT_REPORT`.
 
-## Agent Rouge : code de l'équipe (18/12)
-Cette branche ne développe plus son propre Rouge. `apps/api/src/red` reprend tel quel le code de l'équipe (louis370/Hackathon, commit a92a552) : `ports.ts`, `run-context.ts`, `scenarios.ts`, `variant-generator.ts`, `red.controller.dto.ts`.
-Seuls deux fichiers sont propres à l'intégration :
-- `backend-adapter.ts` : relie les ports du Rouge à nos services (IllicoService, EventsService, LlmService, BlueService). Il interrompt le scénario à la remise à zéro. Les protections Guardian (plafond, « Est-ce une arnaque ? ») renvoient BLOCKED ou PENDING au Rouge.
-- `red.service.ts` : orchestration reprise de l'équipe, lancée en arrière-plan pour que le tableau de bord suive l'attaque. Pour la variante d'évasion, le fraudeur évite les agents déjà suspendus. L'apprentissage passe par `blue.learn`, seulement si de l'argent est passé avec le bouclier actif.
-
-Changements nécessaires côté données :
-- la variante d'évasion attend les expéditeurs `evasion-victim-01..06` (ajoutés au seed, ils remplacent nos 3 victimes de variante) ;
-- `POST /red/run` valide le corps avec le DTO de l'équipe (`variant` ou `scenario` : A, B, A_VARIANT, MONEY_LAUNDERING).
-
-Non repris : `dashboard.ts`, `demo.ts`, `mocks/` et `__tests__/`. Ce sont les outils autonomes de l'équipe pour tester le Rouge avec des mocks ; ils sont déjà exclus de la compilation chez elle.
+## Agent Rouge : celui de l'équipe, plus 4 attaques sur nos défenses (18/12)
+`apps/api/src/red` est celui de `main`, inchangé (scénarios BASE, EVASION, A, B, A_VARIANT, MONEY_LAUNDERING ; `POST /red/run`).
+Les attaques ajoutées sont dans `apps/api/src/red/defense/` et réutilisent `RunCtx` et `createBackendIllicoApi` de l'équipe :
+DEVICE_FARM, SOCIAL_ENGINEERING, COOLING_BYPASS, MULE_REPUTATION (`POST /red/defense/run { attack, shield }`).
+Les victimes simulées annulent quand le Gardien les prévient, sauf une (SOCIAL_ENGINEERING) qui confirme : le résultat montre ce qui passe quand même.
 
 ## Abandonnés (spec v2)
 

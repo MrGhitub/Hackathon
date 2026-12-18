@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState, type ReactNode } from 'react';
 import type { GraphEdge, GraphNode, MkEvent } from '@mokengeli/shared';
-import { api, type Alert, type Notification, type Playbook, type ProfileRow, type Rule } from '../api';
+import { api, type Alert, type DefenseAttack, type Notification, type Playbook, type ProfileRow, type Rule } from '../api';
 import { LogRow, PendingRow, alertTitle } from '../components/AlertDetail';
 import { IncidentReport } from '../components/IncidentReport';
 import { NetworkGraph } from '../components/NetworkGraph';
@@ -62,15 +62,42 @@ function Stat({ icon, n, label }: { icon: string; n: number | string; label: str
   return <div className="flex items-center gap-3"><span className="grid h-12 w-12 place-items-center rounded-full bg-[#2E3137] text-xl">{icon}</span><span className="text-2xl font-light">{n}</span><span className="text-mute">{label}</span></div>;
 }
 
+export type LastRun = { title: string; shield: boolean; passed: number; stopped: number; lines: { ok: boolean; text: string }[] };
+
+function RunBanner({ r }: { r: LastRun }) {
+  return (
+    <div className="border-b border-line bg-[#1B1D21] px-6 py-2 text-sm">
+      <div className="flex flex-wrap items-center gap-4">
+        <b>Dernière attaque : {r.title}</b>
+        <span className={r.shield ? 'text-ok' : 'text-hi2'}>bouclier {r.shield ? 'ON' : 'OFF'}</span>
+        <span>arrêté <b className="text-ok">{r.stopped.toLocaleString('fr-FR')} $</b></span>
+        <span>passé <b className={r.passed ? 'text-hi2' : ''}>{r.passed.toLocaleString('fr-FR')} $</b></span>
+      </div>
+      {!!r.lines.length && <ul className="mt-1 grid grid-cols-2 gap-x-6 text-xs text-mute">{r.lines.slice(0, 8).map((l, i) => <li key={i}><span className={l.ok ? 'text-ok' : 'text-hi2'}>{l.ok ? '■ arrêté' : '■ passé'}</span> {l.text}</li>)}</ul>}
+    </div>
+  );
+}
+
 type Tab = 'overview' | 'timeline' | 'graph' | 'artifacts' | 'exec';
 
-export function XdrIncidents({ alerts, playbooks, events, graph, notes, tick, running, busy, onRun, onReset, onDecide, onRollback, onResolve, onAnswer, refresh, learned, onActivateRule }: {
+const ATTACKS: { id: string; label: string; team: boolean }[] = [
+  { id: 'BASE', label: 'Réseau de mules (scénario de l’équipe)', team: true },
+  { id: 'EVASION', label: 'Variante d’évasion (scénario de l’équipe)', team: true },
+  { id: 'DEVICE_FARM', label: 'Ferme de comptes sur un téléphone émulé', team: false },
+  { id: 'SOCIAL_ENGINEERING', label: 'Faux agent Rawbank au téléphone', team: false },
+  { id: 'COOLING_BYPASS', label: 'Vider un compte volé en petits montants', team: false },
+  { id: 'MULE_REPUTATION', label: 'Mule déjà signalée, nouvelles victimes', team: false },
+];
+
+export function XdrIncidents({ alerts, playbooks, events, graph, notes, tick, running, busy, onRun, onAttack, lastRun, onReset, onDecide, onRollback, onResolve, onAnswer, refresh, learned, onActivateRule }: {
   alerts: Alert[]; playbooks: Playbook[]; events: MkEvent[]; graph: { nodes: GraphNode[]; edges: GraphEdge[] }; notes: Notification[]; tick: number;
   running: boolean; busy: boolean; onRun: (v: 'BASE' | 'EVASION') => void; onReset: () => void;
+  onAttack: (a: DefenseAttack) => void; lastRun: LastRun | null;
   onDecide: (alertId: string, actionId: string, ok: boolean) => void; onRollback: (id: string, note: string) => void; onResolve: (id: string) => void;
   onAnswer: (n: Notification, v: string) => void; refresh: () => void; learned: Rule[]; onActivateRule: (id: string) => void;
 }) {
   const [sel, setSel] = useState<string | null>(null);
+  const [atk, setAtk] = useState('BASE');
   const [tab, setTab] = useState<Tab>('overview');
   const [sort, setSort] = useState<'recent' | 'score'>('recent');
   const [star, setStar] = useState<Set<string>>(new Set());
@@ -88,12 +115,17 @@ export function XdrIncidents({ alerts, playbooks, events, graph, notes, tick, ru
       <div className="flex items-center gap-4 border-b border-line bg-[#1F2125] px-6 py-3">
         <h1 className="text-[26px] font-light">Incidents</h1>
         <span className="text-sm italic text-mute">{alerts.length} résultat(s)</span>
-        <span className="ml-auto text-xs text-dim" title="Code de l'agent Rouge de l'équipe, utilisé ici pour éprouver le Bleu et Guardian">Attaque de test (agent Rouge de l’équipe) :</span>
-        <button disabled={running || busy} onClick={() => onRun('BASE')} className="rounded border border-line px-3 py-1.5 text-sm font-bold text-ink hover:bg-panel2 disabled:opacity-40">▶ Réseau de mules</button>
-        <button disabled={running || busy} onClick={() => onRun('EVASION')} className="rounded border border-line px-3 py-1.5 text-sm font-bold text-ink hover:bg-panel2 disabled:opacity-40">▶ Variante d’évasion</button>
+        <span className="ml-auto text-xs text-dim" title="Agent Rouge de l'équipe (scénarios de main) + attaques ajoutées qui visent nos défenses Bleu/Vert">Attaque Rouge :</span>
+        <select value={atk} onChange={(e) => setAtk(e.target.value)} className="rounded border border-line bg-panel px-2 py-1.5 text-sm">
+          <optgroup label="Agent Rouge de l’équipe">{ATTACKS.filter((x) => x.team).map((x) => <option key={x.id} value={x.id}>{x.label}</option>)}</optgroup>
+          <optgroup label="Attaques sur nos défenses (Bleu/Vert)">{ATTACKS.filter((x) => !x.team).map((x) => <option key={x.id} value={x.id}>{x.label}</option>)}</optgroup>
+        </select>
+        <button disabled={running || busy} onClick={() => (atk === 'BASE' || atk === 'EVASION' ? onRun(atk) : onAttack(atk as DefenseAttack))}
+          className="rounded border border-line px-3 py-1.5 text-sm font-bold text-ink hover:bg-panel2 disabled:opacity-40">▶ Lancer</button>
         <button disabled={busy} onClick={onReset} className="rounded border border-line px-3 py-1.5 text-sm font-bold text-mute hover:bg-panel2">↺ Remettre à zéro</button>
         {running && <span className="animate-pulse text-sm font-bold text-hi2">● attaque en cours</span>}
       </div>
+      {lastRun && <RunBanner r={lastRun} />}
       {learned.filter((r) => !r.active).map((r) => (
         <div key={r.id} className="flex items-center gap-3 border-b border-violet/40 bg-violet/10 px-6 py-2 text-sm">
           <span className="rounded bg-violet px-1.5 text-xs font-black text-white">{r.id}</span>

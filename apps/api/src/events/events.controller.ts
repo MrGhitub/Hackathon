@@ -1,10 +1,10 @@
-import { Controller, Get, MessageEvent, Sse } from '@nestjs/common';
+import { Controller, Get, MessageEvent, Query, Sse } from '@nestjs/common';
 import { Observable, map } from 'rxjs';
 import { EventsService } from './events.service';
 
 @Controller()
 export class EventsController {
-  constructor(private events: EventsService) {}
+  constructor(private readonly events: EventsService) {}
 
   @Sse('stream')
   stream(): Observable<MessageEvent> {
@@ -12,5 +12,7 @@ export class EventsController {
   }
 
   @Get('events')
-  list() { return this.events.recent(); }
+  list(@Query('limit') limit?: string) {
+    return this.events.listRecent(limit ? Number(limit) : 100);
+  }
 }

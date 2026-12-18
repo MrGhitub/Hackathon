@@ -1,189 +1,393 @@
-import { BadRequestException, Injectable, NotFoundException } from '@nestjs/common';
-import { PrismaService } from '../prisma.service';
+import { Injectable } from '@nestjs/common';
+import { CustomerAnswer, FieldAgentAnswer, RiskResult } from '@mokengeli/shared';
 import { EventsService } from '../events/events.service';
-import { AlertsService } from '../alerts/alerts.service';
-import { CHOICES, TEMPLATES } from './templates';
-import { DEMO } from '../demo.config';
-import { ShieldService } from '../illico/shield.service';
-import { HOUR, money } from '../util';
-
-const clean = (s: string) => s.replace(/https?:\/\/\S+|www\.\S+/gi, '').slice(0, 400).trim();
+import { PrismaService } from '../prisma/prisma.service';
 
 @Injectable()
 export class GuardianService {
-  constructor(private prisma: PrismaService, private events: EventsService, private alerts: AlertsService, private shield: ShieldService) {}
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly events: EventsService,
+  ) {}
 
-  private async notify(data: { target: 'FIELD_AGENT' | 'CUSTOMER'; targetId: string; channel?: string; kind: string; title: string; message: string; txId?: string }, summary: string) {
-    const n = await this.prisma.notification.create({ data });
-    await this.events.emit({ type: 'GUARDIAN_NOTIFIED', actor: 'GUARDIAN', summary, payload: { notification: this.view(n) } });
-    return n;
-  }
-
-  view(n: any) {
-    return { ...n, choices: (CHOICES as any)[n.kind] ?? [] };
-  }
-
-  /** Message sur le téléphone de l'agent de terrain (une seule alerte par transaction). */
-  async warnFieldAgent(code: string, txId: string, message?: string) {
-    const existing = await this.prisma.notification.findFirst({ where: { target: 'FIELD_AGENT', targetId: code, txId } });
+  async warnFieldAgent(code: string, txId: string, _risk?: RiskResult, customMessage?: string) {
+    const existing = await this.prisma.notification.findFirst({
+      where: { target: 'FIELD_AGENT', targetId: code, txId },
+    });
     if (existing) return existing;
+
     const tx = await this.prisma.transaction.findUnique({ where: { id: txId } });
-    const c = tx && (await this.prisma.customer.findUnique({ where: { id: tx.customerId } }));
-    const text = message ? clean(message) : TEMPLATES.fieldAgent(tx?.amount ?? 0, c?.name ?? 'ce client');
-    return this.notify({ target: 'FIELD_AGENT', targetId: code, kind: 'FIELD_AGENT_WARNING', title: 'Terminal agent illicocash', message: text, txId },
-      `Le téléphone de ${code} affiche « Ne remettez pas l'argent »`);
+    const customer = tx ? await this.prisma.customer.findUnique({ where: { id: tx.customerId } }) : null;
+
+    const amount = tx?.amount ?? 0;
+    const name = customer?.name ?? 'Client';
+    const message =
+      customMessage ??
+      `⚠️ MOKENGELI : retrait de ${amount} $ pour ${name} SUSPENDU. Ne remettez pas l'argent. Demandez une pièce d'identité et contactez le support.`;
+
+    const notif = await this.prisma.notification.create({
+      data: {
+        target: 'FIELD_AGENT',
+        targetId: code,
+        channel: 'APP',
+        category: 'FIELD_AGENT_WARN',
+        message,
+        txId,
+      },
+    });
+
+    await this.events.emit({
+      type: 'GUARDIAN_NOTIFIED',
+      actor: 'GUARDIAN',
+      summary: `Agent ${code} prévenu : retrait de ${amount} $ (${name}) suspendu`,
+      payload: {
+        notificationId: notif.id,
+        target: 'FIELD_AGENT',
+        targetId: code,
+        channel: 'APP',
+        category: 'FIELD_AGENT_WARN',
+        txId,
+        message,
+        choices: [
+          { value: 'REFUSED', label: "J'ai refusé le retrait" },
+          { value: 'PAID_ANYWAY', label: "J'ai déjà payé" },
+        ],
+      },
+    });
+
+    return notif;
   }
 
-  /** Prévient les victimes en amont du groupe, dans leur langue. */
-  async notifyVictims(customerIds: string[], cluster: string[], message?: string) {
-    const out = [];
-    for (const vid of customerIds) {
-      const v = await this.prisma.customer.findUnique({ where: { id: vid } });
-      if (!v) continue;
-      if (await this.prisma.notification.findFirst({ where: { targetId: vid, kind: 'VICTIM' } })) continue;
-      const sent = await this.prisma.transaction.findMany({ where: { type: 'TRANSFER', customerId: vid, toCustomerId: { in: cluster }, status: 'COMPLETED' } });
-      if (!sent.length) continue;
-      const amount = sent.reduce((s, t) => s + t.amount, 0);
-      const phones = [...new Set(sent.map((t) => t.toPhone ?? ''))].join(', ');
-      const text = v.lang === 'ln' ? TEMPLATES.victim.ln(phones, amount) : message ? clean(message) : TEMPLATES.victim.fr(phones, amount);
-      out.push(await this.notify({ target: 'CUSTOMER', targetId: vid, kind: 'VICTIM', title: 'illicocash', message: text },
-        `${v.name} est prévenu(e) : ${money(amount)} envoyés à des comptes signalés`));
+  async notifyVictims(customerIds: string[], customMessage?: string) {
+    const notifications = [];
+    for (const customerId of customerIds) {
+      const customer = await this.prisma.customer.findUnique({ where: { id: customerId } });
+      if (!customer) continue;
+
+      const existing = await this.prisma.notification.findFirst({
+        where: { target: 'CUSTOMER', targetId: customerId, category: 'VICTIM_WARN' },
+      });
+      if (existing) {
+        notifications.push(existing);
+        continue;
+      }
+
+      const lastTransfer = await this.prisma.transaction.findFirst({
+        where: { type: 'TRANSFER', customerId },
+        orderBy: { createdAt: 'desc' },
+      });
+      const toPhone = lastTransfer?.toPhone ?? '+243891000000';
+      const amount = lastTransfer?.amount ?? 0;
+
+      const message =
+        customMessage ??
+        (customer.lang === 'ln'
+          ? `MOKENGELI illicocash : nimero ${toPhone} oyo otindelaki ${amount} $ ezali na likama ya moyibi. Bato moko balobaki na yo ete ozwi mbongo to bazali ba agent ya Rawbank ?`
+          : `MOKENGELI illicocash : le numéro ${toPhone} à qui vous avez envoyé ${amount} $ est signalé comme frauduleux. Avez-vous été contacté par quelqu'un qui vous promettait un gain ou se présentait comme agent Rawbank ?`);
+
+      const notif = await this.prisma.notification.create({
+        data: {
+          target: 'CUSTOMER',
+          targetId: customerId,
+          channel: 'APP',
+          category: 'VICTIM_WARN',
+          message,
+          txId: lastTransfer?.id ?? null,
+        },
+      });
+
+      await this.events.emit({
+        type: 'GUARDIAN_NOTIFIED',
+        actor: 'GUARDIAN',
+        summary: `Victime ${customer.name} (${customer.lang.toUpperCase()}) prévenue`,
+        payload: {
+          notificationId: notif.id,
+          target: 'CUSTOMER',
+          targetId: customerId,
+          customerName: customer.name,
+          lang: customer.lang,
+          channel: 'APP',
+          category: 'VICTIM_WARN',
+          message,
+          choices: [
+            { value: 'SCAMMED', label: "Oui, on m'a arnaqué" },
+            { value: 'LEGIT', label: "Non, c'est une opération normale" },
+          ],
+        },
+      });
+
+      notifications.push(notif);
     }
-    return out.map((n) => n.id);
+    return notifications;
   }
 
-  /** Demande aux titulaires des comptes anciens s'ils ont prêté leur compte. Compte re-lié → SMS (l'app est sur le téléphone du fraudeur). */
   async askAccountHolders(customerIds: string[]) {
-    const out = [];
-    for (const id of customerIds) {
-      const c = await this.prisma.customer.findUnique({ where: { id }, include: { devices: true } });
-      if (!c) continue;
-      if (await this.prisma.notification.findFirst({ where: { targetId: id, kind: { in: ['LENT_APP', 'LENT_SMS'] } } })) continue;
-      const rebind = c.devices.filter((d) => d.rebound && d.active).sort((a, b) => b.firstSeen.getTime() - a.firstSeen.getTime())[0];
-      if (rebind && Date.now() - rebind.firstSeen.getTime() < DEMO.recentRebindHours * HOUR) {
-        const date = rebind.firstSeen.toLocaleString('fr-FR', { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' });
-        out.push(await this.notify({ target: 'CUSTOMER', targetId: id, channel: 'SMS', kind: 'LENT_SMS', title: `SMS au ${c.phone}`, message: TEMPLATES.lentSms(date) },
-          `${c.name} est contacté(e) par SMS (compte re-lié à un autre téléphone)`));
-      } else {
-        const inflow = await this.prisma.transaction.aggregate({ _sum: { amount: true },
-          where: { type: 'TRANSFER', toCustomerId: id, status: 'COMPLETED', createdAt: { gt: new Date(Date.now() - 24 * HOUR) } } });
-        out.push(await this.notify({ target: 'CUSTOMER', targetId: id, kind: 'LENT_APP', title: 'illicocash', message: TEMPLATES.lentApp(inflow._sum.amount ?? 0) },
-          `${c.name} reçoit une question dans l'app : a-t-il prêté son compte ?`));
+    const notifications = [];
+    for (const customerId of customerIds) {
+      const customer = await this.prisma.customer.findUnique({
+        where: { id: customerId },
+        include: { devices: { orderBy: { firstSeen: 'asc' } } },
+      });
+      if (!customer) continue;
+
+      const existing = await this.prisma.notification.findFirst({
+        where: { target: 'CUSTOMER', targetId: customerId, category: { in: ['ACCOUNT_HOLDER', 'ACCOUNT_HOLDER_SMS'] } },
+      });
+      if (existing) {
+        notifications.push(existing);
+        continue;
       }
+
+      const isRebound = customer.devices.length > 1;
+      const activeDevice = customer.devices.find((d) => d.active);
+      const dayAgo = new Date(Date.now() - 24 * 3600 * 1000);
+      const inflows = await this.prisma.transaction.findMany({
+        where: { type: 'TRANSFER', toCustomerId: customerId, createdAt: { gte: dayAgo } },
+      });
+      const totalInflow = inflows.reduce((s, t) => s + t.amount, 0);
+
+      // Sarah (rebound) NEVER receives an in-app notification because it would go to the fraudster's phone!
+      const channel = isRebound ? 'SMS' : 'APP';
+      const category = isRebound ? 'ACCOUNT_HOLDER_SMS' : 'ACCOUNT_HOLDER';
+      const rebindDate = activeDevice ? activeDevice.firstSeen.toLocaleDateString('fr-FR') : "aujourd'hui";
+
+      const message = isRebound
+        ? `Votre compte illicocash a été lié à un nouveau téléphone le ${rebindDate}. Était-ce vous ?`
+        : `MOKENGELI illicocash : votre compte a reçu ${totalInflow} $ de plusieurs inconnus et l'argent est ressorti aussitôt. Il est suspendu par précaution. Avez-vous fait ces opérations pour quelqu'un d'autre ?`;
+
+      const notif = await this.prisma.notification.create({
+        data: {
+          target: 'CUSTOMER',
+          targetId: customerId,
+          channel,
+          category,
+          message,
+        },
+      });
+
+      await this.events.emit({
+        type: 'GUARDIAN_NOTIFIED',
+        actor: 'GUARDIAN',
+        summary: isRebound
+          ? `SMS/Centre d'appels vers ${customer.name} (compte re-lié, jamais dans l'app)`
+          : `Demande dans l'app à ${customer.name} (compte ancien suspect)`,
+        payload: {
+          notificationId: notif.id,
+          target: 'CUSTOMER',
+          targetId: customerId,
+          customerName: customer.name,
+          channel,
+          category,
+          message,
+          choices: isRebound
+            ? [
+                { value: 'LENT', label: "Oui, j'ai confié mon compte à quelqu'un" },
+                { value: 'NOT_RECOGNIZED', label: 'Non, je ne reconnais pas ce téléphone' },
+              ]
+            : [
+                { value: 'LENT', label: "Oui, quelqu'un me l'a demandé" },
+                { value: 'NOT_RECOGNIZED', label: 'Non, je ne reconnais pas ces opérations' },
+              ],
+        },
+      });
+
+      notifications.push(notif);
     }
-    return out.map((n) => n.id);
+    return notifications;
   }
 
-  /** Arnaque sociale : demande de confirmation sur le téléphone de l'expéditeur. */
-  private async resolveScamCheck(n: { id: string; targetId: string; txId: string | null; channel: string; title: string }, answer: 'CANCEL_SCAM' | 'CONFIRM') {
-    const tx = n.txId ? await this.prisma.transaction.findUnique({ where: { id: n.txId } }) : null;
-    if (!tx || tx.status !== 'PENDING') return { ok: true, info: 'transfert déjà traité' };
-    const [from, to] = await Promise.all([this.prisma.customer.findUnique({ where: { id: tx.customerId } }), this.prisma.customer.findUnique({ where: { id: tx.toCustomerId ?? '' } })]);
-    if (answer === 'CANCEL_SCAM') {
-      await this.prisma.transaction.update({ where: { id: tx.id }, data: { status: 'BLOCKED', resolvedAt: new Date() } });
-      await this.notify({ target: 'CUSTOMER', targetId: tx.customerId, kind: 'PREVENTION', title: 'illicocash', message: TEMPLATES.scamCancelled }, `${from?.name} a annulé l'envoi : ${money(tx.amount)} protégés`);
-      await this.events.emit({ type: 'CUSTOMER_RESPONDED', actor: 'HUMAN', summary: `${from?.name} annule : arnaque évitée (${money(tx.amount)})`, payload: { txId: tx.id, answer } });
-      return { ok: true, status: 'CANCELLED', saved: tx.amount };
-    }
-    // confirmé : le délai de sécurité s'applique quand même
-    const sent24 = (await this.prisma.transaction.findMany({ where: { type: 'TRANSFER', customerId: tx.customerId, toCustomerId: tx.toCustomerId, status: 'COMPLETED', createdAt: { gt: new Date(Date.now() - 24 * HOUR) } } }))
-      .reduce((s, t) => s + t.amount, 0);
-    if (this.shield.cooling && sent24 + tx.amount > DEMO.newPayeeCapUsd) {
-      await this.prisma.transaction.update({ where: { id: tx.id }, data: { status: 'BLOCKED', resolvedAt: new Date() } });
-      await this.coolingNotice(tx.customerId, { name: to?.name ?? '' }, tx.amount, Math.max(0, DEMO.newPayeeCapUsd - sent24));
-      return { ok: true, status: 'CAPPED' };
-    }
-    if (!from || !to || from.balance < tx.amount || from.status === 'FROZEN' || to.status === 'FROZEN') {
-      await this.prisma.transaction.update({ where: { id: tx.id }, data: { status: 'BLOCKED', resolvedAt: new Date() } });
-      return { ok: true, status: 'BLOCKED' };
-    }
-    await this.prisma.transaction.update({ where: { id: tx.id }, data: { status: 'COMPLETED', resolvedAt: new Date() } });
-    await this.prisma.customer.update({ where: { id: from.id }, data: { balance: { decrement: tx.amount } } });
-    await this.prisma.customer.update({ where: { id: to.id }, data: { balance: { increment: tx.amount } } });
-    await this.events.emit({ type: 'CUSTOMER_RESPONDED', actor: 'HUMAN', summary: `${from.name} confirme l'envoi de ${money(tx.amount)} à ${to.name}`, payload: { txId: tx.id, answer } });
-    return { ok: true, status: 'COMPLETED' };
-  }
+  async respondFieldAgent(notificationId: string, answer: FieldAgentAnswer) {
+    const notif = await this.prisma.notification.findUniqueOrThrow({ where: { id: notificationId } });
+    await this.prisma.notification.update({
+      where: { id: notificationId },
+      data: { answer },
+    });
 
-  async scamCheck(customerId: string, txId: string, to: { name: string; phone: string }, amount: number, reputation: { score: number; reasons: { label: string }[] }, minutes: number) {
-    const rep = reputation.score >= 40 ? ` Ce numéro est déjà signalé : ${reputation.reasons.map((r) => r.label).join(', ')}.` : '';
-    const n = await this.notify({ target: 'CUSTOMER', targetId: customerId, kind: 'SCAM_CHECK', title: 'illicocash', message: TEMPLATES.scamCheck(amount, to.name, minutes, rep), txId },
-      `Le Gardien demande « Est-ce une arnaque ? » avant d'envoyer ${money(amount)} à ${to.name} (réputation du bénéficiaire ${reputation.score}/100)`);
-    await this.events.emit({ type: 'SCAM_CHECK_SENT', actor: 'GUARDIAN', summary: `Transfert de ${money(amount)} suspendu : confirmation demandée (appel récent, bénéficiaire inconnu)`, payload: { txId, customerId, reputation: reputation.score } });
-    return n;
-  }
+    const agent = await this.prisma.fieldAgent.findUnique({ where: { code: notif.targetId } });
 
-  async coolingNotice(customerId: string, to: { name: string }, amount: number, allowed: number) {
-    return this.notify({ target: 'CUSTOMER', targetId: customerId, kind: 'INFO', title: 'illicocash', message: TEMPLATES.cooling(amount, DEMO.newPayeeCapUsd, allowed) },
-      `Délai de sécurité : envoi de ${money(amount)} vers ${to.name} plafonné`);
-  }
-
-  async list(target?: string, targetId?: string) {
-    const rows = await this.prisma.notification.findMany({ where: { ...(target ? { target } : {}), ...(targetId ? { targetId } : {}) }, orderBy: { createdAt: 'asc' } });
-    return rows.map((n) => this.view(n));
-  }
-
-  private async answer(notificationId: string, answer: string) {
-    const n = await this.prisma.notification.findUnique({ where: { id: notificationId } });
-    if (!n) throw new NotFoundException('notification inconnue');
-    if (n.answer) throw new BadRequestException('déjà répondu');
-    return this.prisma.notification.update({ where: { id: n.id }, data: { answer } });
-  }
-
-  async fieldAgentRespond(notificationId: string, answer: 'REFUSED' | 'PAID_ANYWAY') {
-    if (!['REFUSED', 'PAID_ANYWAY'].includes(answer)) throw new BadRequestException('réponse invalide');
-    const n = await this.answer(notificationId, answer);
-    const code = n.targetId;
     if (answer === 'REFUSED') {
-      await this.events.emit({ type: 'FIELD_AGENT_RESPONDED', actor: 'HUMAN', summary: `${code} a refusé le retrait : l'agent coopère`, payload: { code, answer, notificationId } });
-      return { ok: true };
+      if (notif.txId) {
+        const tx = await this.prisma.transaction.findUnique({ where: { id: notif.txId } });
+        if (tx && tx.status === 'HELD') {
+          await this.prisma.transaction.update({
+            where: { id: tx.id },
+            data: { status: 'BLOCKED', resolvedAt: new Date() },
+          });
+          await this.events.emit({
+            type: 'TX_BLOCKED',
+            actor: 'GUARDIAN',
+            summary: `Retrait de ${tx.amount} $ refusé par ${notif.targetId}`,
+            payload: { txId: tx.id, code: notif.targetId },
+          });
+        }
+      }
+
+      await this.events.emit({
+        type: 'FIELD_AGENT_RESPONDED',
+        actor: 'GUARDIAN',
+        summary: `Agent ${notif.targetId} coopère : retrait refusé (score inchangé)`,
+        payload: { notificationId, code: notif.targetId, answer, agentRisk: agent?.risk ?? 0 },
+      });
+
+      return { status: 'OK', answer, agentRisk: agent?.risk ?? 0 };
     }
-    // payé malgré l'alerte : +30 au score de l'agent, nouvelle alerte AGENT (sans accusation automatique)
-    const agent = await this.prisma.fieldAgent.update({ where: { code }, data: { risk: { increment: DEMO.agentRiskPaidAnyway } } });
-    if (n.txId) {
-      const tx = await this.prisma.transaction.findUnique({ where: { id: n.txId } });
+
+    // PAID_ANYWAY after alert -> +30 to agent score + new AGENT alert
+    const newRisk = Math.min(100, (agent?.risk ?? 0) + 30);
+    if (agent) {
+      await this.prisma.fieldAgent.update({
+        where: { code: agent.code },
+        data: { risk: newRisk },
+      });
+    }
+
+    if (notif.txId) {
+      const tx = await this.prisma.transaction.findUnique({ where: { id: notif.txId } });
       if (tx && tx.status !== 'COMPLETED') {
-        await this.prisma.transaction.update({ where: { id: tx.id }, data: { status: 'COMPLETED', resolvedAt: new Date() } });
-        await this.prisma.customer.update({ where: { id: tx.customerId }, data: { balance: { decrement: tx.amount } } });
-        await this.events.emit({ type: 'TX_COMPLETED', actor: 'HUMAN', summary: `Cash remis malgré l'alerte : ${money(tx.amount)} chez ${code}`, payload: { txId: tx.id, code } });
+        await this.prisma.transaction.update({
+          where: { id: tx.id },
+          data: { status: 'COMPLETED', resolvedAt: new Date() },
+        });
       }
     }
-    await this.events.emit({ type: 'FIELD_AGENT_RESPONDED', actor: 'HUMAN', summary: `${code} a payé malgré l'alerte : score de l'agent ${agent.risk}`, payload: { code, answer, notificationId, risk: agent.risk } });
-    const alert = await this.alerts.raise('AGENT', code, { score: Math.min(100, agent.risk), reasons: [{ ruleId: 'GARDIEN', label: "Cash remis après l'alerte MOKENGELI", weight: DEMO.agentRiskPaidAnyway }] }, [],
-      `Alerte N3 agent ${code} : cash remis malgré l'alerte`, 3);
-    // niveau 3 : relayée directement aux ingénieurs
-    await this.prisma.alert.update({ where: { id: alert.id }, data: { escalated: true } });
-    await this.prisma.notification.create({ data: { target: 'ENGINEER', targetId: 'astreinte', kind: 'ESCALATION', title: 'Alerte niveau 3', message: `${code} a remis le cash malgré l'alerte` } });
-    await this.events.emit({ type: 'ALERT_ESCALATED', actor: 'GUARDIAN', summary: `Alerte niveau 3 relayée aux ingénieurs : ${code} a payé malgré l'alerte`, payload: { alertId: alert.id } });
-    await this.alerts.setExplanation(alert.id, `${code} a remis le cash après l'alerte MOKENGELI. Ce n'est pas une preuve de complicité : l'agent a pu être pressé ou trompé. Vérifiez avec lui avant toute sanction.`);
-    await this.alerts.createPending(alert.id, 'suspend_agent_float', { code, reason: "Cash remis après l'alerte" }, "L'agent a payé malgré l'alerte du Gardien");
-    return { ok: true, alertId: alert.id };
+
+    const reasons = [
+      {
+        ruleId: 'AGENT_PAID_ANYWAY',
+        label: "L'agent a payé après réception de l'alerte MOKENGELI",
+        weight: 30,
+      },
+    ];
+    const alert = await this.prisma.alert.create({
+      data: {
+        entityType: 'AGENT',
+        entityId: notif.targetId,
+        clusterIds: JSON.stringify([]),
+        score: newRisk,
+        reasons: JSON.stringify(reasons),
+        explanation: `L'agent ${notif.targetId} a déclaré avoir déjà remis l'argent après l'alerte. Score agent +30 (${newRisk}/100) ; vérification humaine recommandée sans présumer de complicité.`,
+        status: 'OPEN',
+      },
+    });
+
+    await this.events.emit({
+      type: 'FIELD_AGENT_RESPONDED',
+      actor: 'GUARDIAN',
+      summary: `Agent ${notif.targetId} a payé malgré l'alerte (score +30 → ${newRisk})`,
+      payload: { notificationId, code: notif.targetId, answer, agentRisk: newRisk },
+    });
+
+    await this.events.emit({
+      type: 'ALERT_RAISED',
+      actor: 'GUARDIAN',
+      summary: `Nouvelle alerte AGENT sur ${notif.targetId} (score ${newRisk})`,
+      payload: { alertId: alert.id, entityType: 'AGENT', entityId: notif.targetId, score: newRisk, reasons },
+    });
+
+    return { status: 'OK', answer, agentRisk: newRisk, alertId: alert.id };
   }
 
-  async customerRespond(notificationId: string, answer: 'SCAMMED' | 'LEGIT' | 'LENT' | 'NOT_RECOGNIZED' | 'CANCEL_SCAM' | 'CONFIRM') {
-    if (!['SCAMMED', 'LEGIT', 'LENT', 'NOT_RECOGNIZED', 'CANCEL_SCAM', 'CONFIRM'].includes(answer)) throw new BadRequestException('réponse invalide');
-    const n = await this.answer(notificationId, answer);
-    if (answer === 'CANCEL_SCAM' || answer === 'CONFIRM') return this.resolveScamCheck(n, answer);
-    const c = await this.prisma.customer.findUnique({ where: { id: n.targetId } });
-    const name = c?.name ?? n.targetId;
-    let summary = '';
-    const payload: Record<string, any> = { customerId: n.targetId, answer, notificationId };
+  async respondCustomer(notificationId: string, answer: CustomerAnswer, testimony?: string) {
+    const notif = await this.prisma.notification.findUniqueOrThrow({ where: { id: notificationId } });
+    await this.prisma.notification.update({
+      where: { id: notificationId },
+      data: { answer },
+    });
+
+    const customer = await this.prisma.customer.findUnique({ where: { id: notif.targetId } });
+    const customerName = customer?.name ?? notif.targetId;
+
     if (answer === 'SCAMMED') {
-      // montant « récupérable » : argent envoyé à des comptes dont les fonds sont encore gelés
-      const sent = await this.prisma.transaction.findMany({ where: { type: 'TRANSFER', customerId: n.targetId, status: 'COMPLETED' } });
-      const frozen = new Set((await this.prisma.customer.findMany({ where: { status: 'FROZEN' }, select: { id: true } })).map((x) => x.id));
-      payload.recoverable = sent.filter((t) => t.toCustomerId && frozen.has(t.toCustomerId)).reduce((s, t) => s + t.amount, 0);
-      summary = `${name} confirme l'arnaque : dossier enrichi, ${money(payload.recoverable)} récupérables`;
-    } else if (answer === 'LEGIT') {
-      summary = `${name} indique une opération normale`;
-    } else if (answer === 'LENT') {
-      summary = `${name} reconnaît avoir prêté son compte : compte toujours gelé, témoignage au dossier`;
-      await this.notify({ target: 'CUSTOMER', targetId: n.targetId, channel: n.channel, kind: 'PREVENTION', title: n.title, message: TEMPLATES.prevention }, `Message de prévention envoyé à ${name}`);
-    } else {
-      summary = `${name} ne reconnaît pas l'opération : requalifié en piratage, traité comme victime`;
-      payload.requalified = 'ACCOUNT_TAKEOVER';
-      await this.notify({ target: 'CUSTOMER', targetId: n.targetId, channel: n.channel, kind: 'INFO', title: n.title, message: TEMPLATES.hacked }, `${name} est orienté(e) vers une agence`);
+      const frozenOrHeld = await this.prisma.transaction.findMany({
+        where: { type: 'CASHOUT', isFraud: true, status: { in: ['HELD', 'BLOCKED'] } },
+      });
+      const recoverable = frozenOrHeld.reduce((s, t) => s + t.amount, 0);
+
+      await this.events.emit({
+        type: 'CUSTOMER_RESPONDED',
+        actor: 'GUARDIAN',
+        summary: `${customerName} confirme l'arnaque (dossier enrichi, ${recoverable} $ récupérables)`,
+        payload: { notificationId, customerId: notif.targetId, answer, recoverable },
+      });
+      return { status: 'OK', answer, recoverable };
     }
-    await this.events.emit({ type: 'CUSTOMER_RESPONDED', actor: 'HUMAN', summary, payload });
-    return { ok: true, ...payload };
+
+    if (answer === 'LEGIT') {
+      await this.events.emit({
+        type: 'CUSTOMER_RESPONDED',
+        actor: 'GUARDIAN',
+        summary: `${customerName} indique une opération normale`,
+        payload: { notificationId, customerId: notif.targetId, answer },
+      });
+      return { status: 'OK', answer };
+    }
+
+    if (answer === 'LENT') {
+      if (customer && customer.status !== 'FROZEN') {
+        await this.prisma.customer.update({
+          where: { id: customer.id },
+          data: { status: 'FROZEN' },
+        });
+      }
+      const preventionMsg =
+        "Prévention Rawbank : votre compte reste gelé. Vous restez responsable des opérations effectuées avec votre compte, et l'argent reçu provenait de victimes d'arnaques. Votre témoignage est joint au dossier fraude.";
+      await this.prisma.notification.create({
+        data: {
+          target: 'CUSTOMER',
+          targetId: notif.targetId,
+          channel: notif.channel,
+          category: 'PREVENTION',
+          message: preventionMsg,
+        },
+      });
+      await this.events.emit({
+        type: 'CUSTOMER_RESPONDED',
+        actor: 'GUARDIAN',
+        summary: `${customerName} confirme avoir prêté son compte (compte gelé, témoignage enregistré)`,
+        payload: {
+          notificationId,
+          customerId: notif.targetId,
+          answer,
+          classification: 'VOLUNTARY_OR_NAIVE_MULE',
+          testimony: testimony ?? 'Contacté contre commission de 10 %',
+        },
+      });
+      return { status: 'OK', answer, classification: 'LENT_FROZEN' };
+    }
+
+    // NOT_RECOGNIZED -> Reclassify as account hijacking victim
+    if (customer) {
+      await this.prisma.customer.update({
+        where: { id: customer.id },
+        data: { role: 'VICTIM', status: 'FROZEN' },
+      });
+    }
+    const orientationMsg =
+      "Votre cas est requalifié en piratage de compte. Vous êtes protégé comme victime : veuillez vous présenter dans une agence Rawbank avec votre pièce d'identité pour sécuriser votre accès.";
+    await this.prisma.notification.create({
+      data: {
+        target: 'CUSTOMER',
+        targetId: notif.targetId,
+        channel: notif.channel,
+        category: 'HIJACK_SUPPORT',
+        message: orientationMsg,
+      },
+    });
+    await this.events.emit({
+      type: 'CUSTOMER_RESPONDED',
+      actor: 'GUARDIAN',
+      summary: `${customerName} ne reconnaît pas l'accès → requalifié en victime de piratage`,
+      payload: {
+        notificationId,
+        customerId: notif.targetId,
+        answer,
+        classification: 'ACCOUNT_HIJACK_VICTIM',
+      },
+    });
+    return { status: 'OK', answer, classification: 'ACCOUNT_HIJACK_VICTIM' };
+  }
+
+  async listNotifications() {
+    return this.prisma.notification.findMany({ orderBy: { createdAt: 'desc' } });
   }
 }

@@ -1,17 +1,29 @@
 {
   "compilerOptions": {
     "module": "commonjs",
-    "target": "ES2022",
-    "declaration": false,
+    "declaration": true,
+    "removeComments": true,
     "emitDecoratorMetadata": true,
     "experimentalDecorators": true,
+    "allowSyntheticDefaultImports": true,
+    "target": "ES2022",
+    "sourceMap": true,
     "outDir": "./dist",
-    "rootDir": "./src",
+    "baseUrl": "./",
+    "incremental": true,
+    "skipLibCheck": true,
     "strict": true,
     "strictPropertyInitialization": false,
-    "skipLibCheck": true,
-    "esModuleInterop": true,
-    "sourceMap": true
+    "esModuleInterop": true
   },
-  "include": ["src"]
+  "include": ["src/**/*", "prisma/**/*"],
+  "exclude": [
+    "node_modules",
+    "dist",
+    "test",
+    "src/red/__tests__",
+    "src/red/mocks",
+    "src/red/dashboard.ts",
+    "src/red/demo.ts"
+  ]
 }

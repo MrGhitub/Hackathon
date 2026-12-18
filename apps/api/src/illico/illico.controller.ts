@@ -3,11 +3,39 @@ import { IllicoService } from './illico.service';
 
 @Controller('illico')
 export class IllicoController {
-  constructor(private illico: IllicoService) {}
-  @Post('accounts') create(@Body() b: { name: string; phone: string; deviceId: string }) { return this.illico.createAccount(b); }
-  @Post('device/rebind') rebind(@Body() b: { customerId: string; deviceId: string }) { return this.illico.rebind(b); }
-  @Post('transfers') transfer(@Body() b: { fromCustomerId: string; toPhone: string; amount: number; callEndedMinutesAgo?: number | null }) { return this.illico.transfer(b); }
-  @Get('beneficiaries/:phone') reputation(@Param('phone') phone: string) { return this.illico.reputation(phone); }
-  @Post('agents/:code/cashout') cashout(@Param('code') code: string, @Body() b: { customerId: string; amount: number }) { return this.illico.cashout(code, b); }
-  @Get('agents') agents() { return this.illico.agents(); }
+  constructor(private readonly illico: IllicoService) {}
+
+  @Get('accounts')
+  listAccounts() {
+    return this.illico.listCustomers();
+  }
+
+  @Get('agents')
+  listAgents() {
+    return this.illico.listAgents();
+  }
+
+  @Post('accounts')
+  createAccount(
+    @Body() body: { name: string; phone: string; deviceId: string; backdateHours?: number; role?: string },
+  ) {
+    return this.illico.createAccount(body);
+  }
+
+  @Post('device/rebind')
+  rebindDevice(
+    @Body() body: { customerId: string; deviceId: string; backdateHours?: number; markRole?: string },
+  ) {
+    return this.illico.rebindDevice(body);
+  }
+
+  @Post('transfers')
+  transfer(@Body() body: { fromCustomerId?: string; from?: string; toPhone: string; amount: number }) {
+    return this.illico.transfer(body);
+  }
+
+  @Post('agents/:code/cashout')
+  cashout(@Param('code') code: string, @Body() body: { customerId: string; amount: number }) {
+    return this.illico.cashout(code, body);
+  }
 }

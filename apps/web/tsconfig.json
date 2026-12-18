@@ -11,7 +11,7 @@
     "types": ["vite/client"],
     "noEmit": true,
     "baseUrl": ".",
-    "paths": { "@mokengeli/shared": ["../../packages/shared/src/index.ts"] }
+    "paths": { "@mokengeli/shared": ["../../packages/shared/index.ts"] }
   },
-  "include": ["src", "../../packages/shared/src"]
+  "include": ["src", "../../packages/shared/index.ts", "../../packages/shared/events.ts"]
 }

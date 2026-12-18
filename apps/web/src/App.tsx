@@ -6,7 +6,7 @@ import { PolicyPage } from './views/PolicyPage';
 import { ProfilesPage } from './views/ProfilesPage';
 import { ActionsJournal } from './views/ActionsJournal';
 import { GuardianLab } from './views/GuardianLab';
-import { XdrIncidents } from './views/XdrIncidents';
+import { XdrIncidents, type LastRun } from './views/XdrIncidents';
 import { Copilot } from './components/Copilot';
 import { useStream } from './hooks/useStream';
 
@@ -32,6 +32,7 @@ export default function App({ user, onLogout }: { user: User; onLogout: () => vo
   const [policies, setPolicies] = useState<Policy[]>([]);
   const [logs, setLogs] = useState<ActionLog[]>([]);
   const [selAlert, setSelAlert] = useState<string | null>(null);
+  const [lastRun, setLastRun] = useState<LastRun | null>(null);
   useEffect(() => { const f = () => setView(viewFromHash()); window.addEventListener('hashchange', f); return () => window.removeEventListener('hashchange', f); }, []);
   const go = (v: View) => { window.location.hash = v; setView(v); };
 
@@ -39,7 +40,7 @@ export default function App({ user, onLogout }: { user: User; onLogout: () => vo
     try {
       const [m, g, a, r, n, h, pb, po, lg] = await Promise.all([api.metrics(), api.graph(), api.alerts(), api.rules(), api.notifications(), api.health(),
         api.playbooks(), api.policies(), api.actions()]);
-      setMetrics(m); setGraph(g); setAlerts(a); setRules(r); setNotes(n); setRunning(!!h.scenario); setPlaybooks(pb); setPolicies(po); setLogs(lg);
+      setMetrics(m); setGraph(g); setAlerts(a); setRules(r); setNotes(n); if (h.scenario) setRunning(true); setPlaybooks(pb); setPolicies(po); setLogs(lg);
     } catch { /* API hors ligne : le bandeau le signale */ }
   }, []);
   useEffect(() => { refresh(); }, [tick, refresh]);
@@ -101,7 +102,23 @@ export default function App({ user, onLogout }: { user: User; onLogout: () => vo
       {error && <div className="bg-hi/20 px-5 py-1.5 text-sm text-hi2">{error}</div>}
       {view === 'surveillance' && (
         <XdrIncidents alerts={alerts} playbooks={playbooks} events={events} graph={graph} notes={notes} tick={tick} running={running} busy={busy}
-          onRun={(v) => act(async () => { await api.run(v, !!metrics?.shield); setRunning(true); })} onReset={() => act(api.reset)}
+          onRun={(v) => act(async () => {
+            setRunning(true);
+            try {
+              const r = await api.run(v, !!metrics?.shield);
+              setLastRun({ title: v === 'BASE' ? 'Réseau de mules (équipe)' : 'Variante d’évasion (équipe)', shield: !!metrics?.shield, passed: r.missedAmount, stopped: r.stoppedAmount,
+                lines: [{ ok: r.stoppedCashouts > 0, text: `${r.stoppedCashouts} retrait(s) arrêté(s), ${r.completedCashouts} payé(s)${r.proposedRuleId ? ` — règle ${r.proposedRuleId} proposée` : ''}` }] });
+            } finally { setRunning(false); }
+          })}
+          onAttack={(a) => act(async () => {
+            setRunning(true);
+            try {
+              const r = await api.attack(a, !!metrics?.shield);
+              setLastRun({ title: r.label, shield: r.shield, passed: r.passedAmount, stopped: r.stoppedAmount,
+                lines: r.attempts.map((x) => ({ ok: x.outcome === 'STOPPED', text: `${x.label} (${x.amount} $) : ${x.detail}` })) });
+            } finally { setRunning(false); }
+          })}
+          lastRun={lastRun} onReset={() => act(async () => { await api.reset(); setLastRun(null); })}
           onDecide={decide} onRollback={rollback} onResolve={(id) => act(() => api.resolveAlert(id))} refresh={refresh}
           learned={learned} onActivateRule={(id) => act(() => api.activateRule(id))}
           onAnswer={(n, v) => act(() => (n.target === 'FIELD_AGENT' ? api.fieldAgentRespond(n.id, v) : api.customerRespond(n.id, v)))} />

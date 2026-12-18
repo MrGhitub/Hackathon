@@ -28,12 +28,12 @@ export function NetworkGraph({ data }: { data: { nodes: GraphNode[]; edges: Grap
     id: e.id, source: e.source, target: e.target,
     label: e.amount ? `${e.amount} $` : undefined,
     animated: e.kind === 'TRANSFER',
-    markerEnd: { type: MarkerType.ArrowClosed, color: e.kind === 'CASHOUT' ? (e.blocked ? '#DC2626' : '#3FB97C') : '#8A9099' },
+    markerEnd: { type: MarkerType.ArrowClosed, color: e.kind === 'CASHOUT' ? ((e.status === 'HELD' || e.status === 'BLOCKED') ? '#DC2626' : '#3FB97C') : '#8A9099' },
     labelStyle: { fill: '#E6E7E9', fontWeight: 700, fontSize: 12 },
     labelBgStyle: { fill: '#1B1D21' },
     style: {
-      stroke: e.kind === 'CASHOUT' ? (e.blocked ? '#DC2626' : '#3FB97C') : e.kind === 'USES_DEVICE' ? '#7C6CF0' : '#8A9099',
-      strokeWidth: e.kind === 'CASHOUT' ? 2.5 : 1.6, strokeDasharray: e.kind === 'CASHOUT' && e.blocked ? '6 4' : undefined,
+      stroke: e.kind === 'CASHOUT' ? ((e.status === 'HELD' || e.status === 'BLOCKED') ? '#DC2626' : '#3FB97C') : e.kind === 'USES_DEVICE' ? '#7C6CF0' : '#8A9099',
+      strokeWidth: e.kind === 'CASHOUT' ? 2.5 : 1.6, strokeDasharray: e.kind === 'CASHOUT' && (e.status === 'HELD' || e.status === 'BLOCKED') ? '6 4' : undefined,
     },
   }));
   const key = data.nodes.map((n) => n.id).join('|');

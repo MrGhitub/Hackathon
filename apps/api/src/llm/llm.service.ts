@@ -1,92 +1,177 @@
-// Client LLM avec appel d'outils : Claude (SDK Anthropic) ou Ollama local (API compatible OpenAI).
-// Timeout par appel, nombre de tours plafonné. Toute erreur remonte : l'appelant bascule sur le fallback déterministe.
 import { Injectable, Logger } from '@nestjs/common';
-import Anthropic from '@anthropic-ai/sdk';
-import { DEMO } from '../demo.config';
-import { withTimeout } from '../util';
+import { RuntimeConfigService } from '../events/runtime-config.service';
 
-export interface ToolSpec { name: string; description: string; input_schema: Record<string, any> }
-export type ToolExec = (name: string, input: any) => Promise<unknown>;
+export interface LlmTool {
+  name: string;
+  description: string;
+  input_schema: Record<string, any>;
+}
+
+export interface LlmToolCall {
+  id: string;
+  name: string;
+  input: Record<string, any>;
+}
+
+export interface LlmResponse {
+  stopReason: 'end_turn' | 'tool_use';
+  text: string;
+  toolCalls: LlmToolCall[];
+  rawContent: any;
+}
 
 @Injectable()
 export class LlmService {
-  private log = new Logger('LLM');
-  private provider = (process.env.LLM_PROVIDER ?? 'anthropic').toLowerCase();
-  private model = process.env.LLM_MODEL || (this.provider === 'anthropic' ? 'claude-opus-5-5' : 'qwen2.5:7b');
-  private timeoutMs = Number(process.env.LLM_TIMEOUT_MS ?? 8000);
-  private client?: Anthropic;
-  private on: boolean;
+  private readonly logger = new Logger(LlmService.name);
 
-  constructor() {
-    const key = process.env.LLM_API_KEY || process.env.ANTHROPIC_API_KEY;
-    if (this.provider === 'anthropic' && key) this.client = new Anthropic({ apiKey: key, maxRetries: 0, timeout: this.timeoutMs });
-    const configured = this.provider === 'anthropic' ? !!this.client : true;
-    this.on = process.env.LLM_ENABLED !== 'false' && configured;
+  constructor(private readonly config: RuntimeConfigService) {}
+
+  isEnabled(): boolean {
+    const key = process.env.LLM_API_KEY;
+    return this.config.llmEnabled && !!key && key !== 'xxx' && key.trim().length > 0;
   }
 
-  get enabled() { return this.on; }
-  setEnabled(v: boolean) { this.on = v && (this.provider !== 'anthropic' || !!this.client); return this.on; }
-  info() { return { provider: this.provider, model: this.model, enabled: this.on, configured: this.provider !== 'anthropic' || !!this.client }; }
-
-  /** Boucle d'appel d'outils. Renvoie le texte final du modèle. */
-  async runAgent(system: string, userText: string, tools: ToolSpec[], exec: ToolExec, maxSteps = DEMO.llm.maxSteps): Promise<string> {
-    if (!this.on) throw new Error('LLM désactivé');
-    return this.provider === 'anthropic' ? this.runAnthropic(system, userText, tools, exec, maxSteps) : this.runOpenAi(system, userText, tools, exec, maxSteps);
+  private getTimeoutMs(): number {
+    const parsed = Number(process.env.LLM_TIMEOUT_MS ?? 8000);
+    return Number.isFinite(parsed) && parsed > 0 ? parsed : 8000;
   }
 
-  private async runAnthropic(system: string, userText: string, tools: ToolSpec[], exec: ToolExec, maxSteps: number) {
-    const messages: Anthropic.MessageParam[] = [{ role: 'user', content: userText }];
-    for (let step = 0; step < maxSteps; step++) {
-      const res = await withTimeout(this.client!.messages.create({
-        model: this.model, max_tokens: DEMO.llm.maxTokens, system, messages,
-        ...(tools.length ? { tools: tools as Anthropic.Tool[] } : {}),
-        output_config: { effort: 'low' },
-      }), this.timeoutMs + 500);
-      if (res.stop_reason === 'refusal') throw new Error('refus du modèle');
-      messages.push({ role: 'assistant', content: res.content });
-      const calls = res.content.filter((b): b is Anthropic.ToolUseBlock => b.type === 'tool_use');
-      if (res.stop_reason !== 'tool_use' || !calls.length) {
-        return res.content.filter((b): b is Anthropic.TextBlock => b.type === 'text').map((b) => b.text).join('\n').trim();
-      }
-      const results: Anthropic.ToolResultBlockParam[] = [];
-      for (const call of calls) {
-        try {
-          results.push({ type: 'tool_result', tool_use_id: call.id, content: JSON.stringify(await exec(call.name, call.input)) });
-        } catch (e: any) {
-          results.push({ type: 'tool_result', tool_use_id: call.id, content: `Erreur : ${e.message}`, is_error: true });
-        }
-      }
-      messages.push({ role: 'user', content: results });
+  async chat(params: {
+    system: string;
+    messages: any[];
+    tools?: LlmTool[];
+    maxTokens?: number;
+  }): Promise<LlmResponse> {
+    if (!this.isEnabled()) {
+      throw new Error('LLM disabled or API key missing');
     }
-    throw new Error('trop de tours');
+
+    const provider = (process.env.LLM_PROVIDER ?? 'anthropic').toLowerCase();
+    const timeoutMs = this.getTimeoutMs();
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+
+    try {
+      if (provider === 'openai') {
+        return await this.callOpenAi(params, controller.signal);
+      }
+      return await this.callAnthropic(params, controller.signal);
+    } finally {
+      clearTimeout(timer);
+    }
   }
 
-  private async runOpenAi(system: string, userText: string, tools: ToolSpec[], exec: ToolExec, maxSteps: number) {
-    const base = (process.env.LLM_BASE_URL || 'http://localhost:11434/v1').replace(/\/$/, '');
-    const messages: any[] = [{ role: 'system', content: system }, { role: 'user', content: userText }];
-    const oaTools = tools.map((t) => ({ type: 'function', function: { name: t.name, description: t.description, parameters: t.input_schema } }));
-    for (let step = 0; step < maxSteps; step++) {
-      const res = await withTimeout(fetch(`${base}/chat/completions`, {
-        method: 'POST',
-        headers: { 'content-type': 'application/json', ...(process.env.LLM_API_KEY ? { authorization: `Bearer ${process.env.LLM_API_KEY}` } : {}) },
-        body: JSON.stringify({ model: this.model, messages, ...(oaTools.length ? { tools: oaTools } : {}), temperature: 0.2 }),
-      }), this.timeoutMs);
-      if (!res.ok) throw new Error(`LLM HTTP ${res.status}`);
-      const data: any = await res.json();
-      const msg = data.choices?.[0]?.message;
-      if (!msg) throw new Error('réponse LLM vide');
-      messages.push(msg);
-      const calls = msg.tool_calls ?? [];
-      if (!calls.length) return String(msg.content ?? '').trim();
-      for (const call of calls) {
-        let content: string;
-        try {
-          const args = typeof call.function.arguments === 'string' ? JSON.parse(call.function.arguments || '{}') : call.function.arguments;
-          content = JSON.stringify(await exec(call.function.name, args));
-        } catch (e: any) { content = `Erreur : ${e.message}`; }
-        messages.push({ role: 'tool', tool_call_id: call.id, content });
-      }
+  private async callAnthropic(
+    params: { system: string; messages: any[]; tools?: LlmTool[]; maxTokens?: number },
+    signal: AbortSignal,
+  ): Promise<LlmResponse> {
+    const model = process.env.LLM_MODEL || 'claude-3-5-sonnet-20241022';
+    const res = await fetch('https://api.anthropic.com/v1/messages', {
+      method: 'POST',
+      signal,
+      headers: {
+        'content-type': 'application/json',
+        'x-api-key': process.env.LLM_API_KEY!,
+        'anthropic-version': '2023-06-01',
+      },
+      body: JSON.stringify({
+        model,
+        max_tokens: params.maxTokens ?? 900,
+        system: params.system,
+        tools: params.tools,
+        messages: params.messages,
+      }),
+    });
+
+    if (!res.ok) {
+      const errText = await res.text().catch(() => res.statusText);
+      throw new Error(`Anthropic API error ${res.status}: ${errText}`);
     }
-    throw new Error('trop de tours');
+
+    const data = (await res.json()) as any;
+    const content: any[] = Array.isArray(data.content) ? data.content : [];
+    const text = content
+      .filter((c) => c.type === 'text')
+      .map((c) => c.text)
+      .join('\n')
+      .trim();
+    const toolCalls: LlmToolCall[] = content
+      .filter((c) => c.type === 'tool_use')
+      .map((c) => ({ id: c.id, name: c.name, input: c.input ?? {} }));
+
+    return {
+      stopReason: data.stop_reason === 'tool_use' && toolCalls.length > 0 ? 'tool_use' : 'end_turn',
+      text,
+      toolCalls,
+      rawContent: content,
+    };
+  }
+
+  private async callOpenAi(
+    params: { system: string; messages: any[]; tools?: LlmTool[]; maxTokens?: number },
+    signal: AbortSignal,
+  ): Promise<LlmResponse> {
+    const model = process.env.LLM_MODEL || 'gpt-4o-mini';
+    const oaiMessages = [{ role: 'system', content: params.system }, ...params.messages];
+    const oaiTools = params.tools?.map((t) => ({
+      type: 'function',
+      function: {
+        name: t.name,
+        description: t.description,
+        parameters: t.input_schema,
+      },
+    }));
+
+    const res = await fetch('https://api.openai.com/v1/chat/completions', {
+      method: 'POST',
+      signal,
+      headers: {
+        'content-type': 'application/json',
+        authorization: `Bearer ${process.env.LLM_API_KEY!}`,
+      },
+      body: JSON.stringify({
+        model,
+        max_tokens: params.maxTokens ?? 900,
+        messages: oaiMessages,
+        tools: oaiTools,
+      }),
+    });
+
+    if (!res.ok) {
+      const errText = await res.text().catch(() => res.statusText);
+      throw new Error(`OpenAI API error ${res.status}: ${errText}`);
+    }
+
+    const data = (await res.json()) as any;
+    const msg = data.choices?.[0]?.message ?? {};
+    const toolCalls: LlmToolCall[] = (msg.tool_calls ?? []).map((tc: any) => ({
+      id: tc.id,
+      name: tc.function?.name,
+      input: JSON.parse(tc.function?.arguments || '{}'),
+    }));
+
+    return {
+      stopReason: toolCalls.length > 0 ? 'tool_use' : 'end_turn',
+      text: msg.content ?? '',
+      toolCalls,
+      rawContent: msg,
+    };
+  }
+
+  async tryJsonPrompt<T>(system: string, userPrompt: string): Promise<T | null> {
+    if (!this.isEnabled()) return null;
+    try {
+      const res = await this.chat({
+        system,
+        messages: [{ role: 'user', content: userPrompt }],
+        maxTokens: 400,
+      });
+      const jsonMatch = res.text.match(/\{[\s\S]*\}/);
+      if (!jsonMatch) return null;
+      return JSON.parse(jsonMatch[0]) as T;
+    } catch (err) {
+      this.logger.warn(`LLM JSON prompt fallback: ${(err as Error).message}`);
+      return null;
+    }
   }
 }
