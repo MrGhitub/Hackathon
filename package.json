@@ -1,0 +1,18 @@
+{
+  "name": "mokengeli",
+  "version": "1.0.0",
+  "private": true,
+  "workspaces": [
+    "apps/api",
+    "packages/shared"
+  ],
+  "scripts": {
+    "build:shared": "npm --workspace=@mokengeli/shared run build",
+    "build:api": "npm --workspace=@mokengeli/api run build",
+    "dev:api": "npm --workspace=@mokengeli/api run start:dev",
+    "prisma:generate": "npm --workspace=@mokengeli/api run prisma:generate",
+    "prisma:push": "npm --workspace=@mokengeli/api run prisma:push",
+    "prisma:seed": "npm --workspace=@mokengeli/api run prisma:seed",
+    "test:api": "npm --workspace=@mokengeli/api run test"
+  }
+}

@@ -1,0 +1,113 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "sqlite"
+  url      = env("DATABASE_URL")
+}
+
+model Customer {
+  id        String       @id @default(cuid())
+  name      String
+  phone     String       @unique
+  lang      String       @default("fr")
+  balance   Float        @default(0)
+  avgInflow Float        @default(50)
+  role      String       @default("CUSTOMER")
+  status    String       @default("ACTIVE")
+  createdAt DateTime     @default(now())
+  devices   DeviceLink[]
+}
+
+model DeviceLink {
+  id         String   @id @default(cuid())
+  deviceId   String
+  customerId String
+  active     Boolean  @default(true)
+  firstSeen  DateTime @default(now())
+  customer   Customer @relation(fields: [customerId], references: [id], onDelete: Cascade)
+
+  @@unique([deviceId, customerId])
+}
+
+model FieldAgent {
+  id     String @id @default(cuid())
+  code   String @unique
+  name   String
+  zone   String
+  float  Float
+  status String @default("ACTIVE")
+  risk   Int    @default(0)
+}
+
+model Transaction {
+  id            String    @id @default(cuid())
+  type          String
+  customerId    String
+  toCustomerId  String?
+  toPhone       String?
+  agentCode     String?
+  amount        Float
+  status        String
+  riskScore     Int       @default(0)
+  reasons       String    @default("[]")
+  isFraud       Boolean   @default(false)
+  scenarioRunId String?
+  createdAt     DateTime  @default(now())
+  resolvedAt    DateTime?
+}
+
+model Alert {
+  id          String   @id @default(cuid())
+  entityType  String
+  entityId    String
+  clusterIds  String   @default("[]")
+  score       Int
+  reasons     String
+  explanation String?
+  status      String   @default("OPEN")
+  createdAt   DateTime @default(now())
+}
+
+model PendingAction {
+  id        String   @id @default(cuid())
+  alertId   String
+  name      String
+  args      String
+  rationale String
+  status    String   @default("PENDING")
+  createdAt DateTime @default(now())
+}
+
+model Rule {
+  id         String  @id
+  label      String
+  definition String
+  weight     Int
+  source     String  @default("BASE")
+  active     Boolean @default(true)
+  backtest   String?
+}
+
+model Notification {
+  id        String   @id @default(cuid())
+  target    String
+  targetId  String
+  channel   String   @default("APP")
+  category  String   @default("GENERAL")
+  message   String
+  txId      String?
+  answer    String?
+  createdAt DateTime @default(now())
+}
+
+model Event {
+  id            String   @id @default(cuid())
+  type          String
+  actor         String
+  summary       String
+  payload       String
+  scenarioRunId String?
+  createdAt     DateTime @default(now())
+}
