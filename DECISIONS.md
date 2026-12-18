@@ -83,6 +83,18 @@ les autres endpoints ne vérifient pas encore le jeton (sinon le Rouge et les te
 
 Changements du contrat partagé (à valider par l'équipe) : métriques `device_shared_accounts`, `emulator_device` ; événements `DEVICE_FLAGGED`, `SCAM_CHECK_SENT`, `TRANSFER_CAPPED`, `INCIDENT_REPORT`.
 
+## Agent Rouge : code de l'équipe (18/12)
+Cette branche ne développe plus son propre Rouge. `apps/api/src/red` reprend tel quel le code de l'équipe (louis370/Hackathon, commit a92a552) : `ports.ts`, `run-context.ts`, `scenarios.ts`, `variant-generator.ts`, `red.controller.dto.ts`.
+Seuls deux fichiers sont propres à l'intégration :
+- `backend-adapter.ts` : relie les ports du Rouge à nos services (IllicoService, EventsService, LlmService, BlueService). Il interrompt le scénario à la remise à zéro. Les protections Guardian (plafond, « Est-ce une arnaque ? ») renvoient BLOCKED ou PENDING au Rouge.
+- `red.service.ts` : orchestration reprise de l'équipe, lancée en arrière-plan pour que le tableau de bord suive l'attaque. Pour la variante d'évasion, le fraudeur évite les agents déjà suspendus. L'apprentissage passe par `blue.learn`, seulement si de l'argent est passé avec le bouclier actif.
+
+Changements nécessaires côté données :
+- la variante d'évasion attend les expéditeurs `evasion-victim-01..06` (ajoutés au seed, ils remplacent nos 3 victimes de variante) ;
+- `POST /red/run` valide le corps avec le DTO de l'équipe (`variant` ou `scenario` : A, B, A_VARIANT, MONEY_LAUNDERING).
+
+Non repris : `dashboard.ts`, `demo.ts`, `mocks/` et `__tests__/`. Ce sont les outils autonomes de l'équipe pour tester le Rouge avec des mocks ; ils sont déjà exclus de la compilation chez elle.
+
 ## Abandonnés (spec v2)
 
 SIM swap, OTP, cartes virtuelles, vérification de visage, console XDR (playbooks et niveaux d'autonomie : réintroduits, voir plus haut) :

@@ -88,9 +88,9 @@ export function XdrIncidents({ alerts, playbooks, events, graph, notes, tick, ru
       <div className="flex items-center gap-4 border-b border-line bg-[#1F2125] px-6 py-3">
         <h1 className="text-[26px] font-light">Incidents</h1>
         <span className="text-sm italic text-mute">{alerts.length} résultat(s)</span>
-        <span className="ml-auto text-xs text-dim">Simulation Agent Rouge :</span>
-        <button disabled={running || busy} onClick={() => onRun('BASE')} className="rounded bg-hi px-3 py-1.5 text-sm font-bold text-white disabled:opacity-40">▶ Scénario de base</button>
-        <button disabled={running || busy} onClick={() => onRun('EVASION')} className="rounded bg-violet px-3 py-1.5 text-sm font-bold text-white disabled:opacity-40">▶ Variante d’évasion</button>
+        <span className="ml-auto text-xs text-dim" title="Code de l'agent Rouge de l'équipe, utilisé ici pour éprouver le Bleu et Guardian">Attaque de test (agent Rouge de l’équipe) :</span>
+        <button disabled={running || busy} onClick={() => onRun('BASE')} className="rounded border border-line px-3 py-1.5 text-sm font-bold text-ink hover:bg-panel2 disabled:opacity-40">▶ Réseau de mules</button>
+        <button disabled={running || busy} onClick={() => onRun('EVASION')} className="rounded border border-line px-3 py-1.5 text-sm font-bold text-ink hover:bg-panel2 disabled:opacity-40">▶ Variante d’évasion</button>
         <button disabled={busy} onClick={onReset} className="rounded border border-line px-3 py-1.5 text-sm font-bold text-mute hover:bg-panel2">↺ Remettre à zéro</button>
         {running && <span className="animate-pulse text-sm font-bold text-hi2">● attaque en cours</span>}
       </div>

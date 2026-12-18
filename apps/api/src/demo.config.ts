@@ -33,6 +33,8 @@ export const DEMO = {
   llm: {
     maxSteps: 8,
     maxTokens: 2000,
+    /** délai max pour la variante générée par le LLM de l'agent Rouge (sinon variante de secours) */
+    timeoutMs: Number(process.env.LLM_TIMEOUT_MS ?? 8000),
   },
 };
 

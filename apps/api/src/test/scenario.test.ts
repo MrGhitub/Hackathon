@@ -50,7 +50,7 @@ const cashouts = (runId: string) => prisma.transaction.findMany({ where: { scena
 
 test('Base, bouclier OFF : les 5 retraits passent (1 300 $), graphe complet', async () => {
   await demo.reset();
-  const { runId } = red.start('BASE', false);
+  const { runId } = red.start({ variant: 'BASE', shield: false });
   await red.wait();
   const txs = await cashouts(runId);
   assert.equal(txs.length, 5);
@@ -64,7 +64,7 @@ test('Base, bouclier OFF : les 5 retraits passent (1 300 $), graphe complet', as
 
 test('Base, bouclier ON : 1er retrait HOLD, groupe de 5 en rouge, AG-007 alerté, 2 actions en attente', async () => {
   await demo.reset();
-  const { runId } = red.start('BASE', true);
+  const { runId } = red.start({ variant: 'BASE', shield: true });
   await red.wait();
   const txs = await cashouts(runId);
   const [m1, m2, m3, jon, sarah] = txs;
@@ -166,7 +166,7 @@ test("« J'ai déjà payé » : score de l'agent +30, nouvelle alerte AGENT", as
   get(ShieldService).enabled = true;
   const illico = get(IllicoService);
   // un retrait suspect isolé pour obtenir une alerte sur le téléphone de l'agent
-  const { runId } = red.start('BASE', true);
+  const { runId } = red.start({ variant: 'BASE', shield: true });
   await red.wait();
   const n = await prisma.notification.findFirst({ where: { target: 'FIELD_AGENT', targetId: 'AG-007' }, orderBy: { createdAt: 'asc' } });
   const before = (await prisma.fieldAgent.findUnique({ where: { code: 'AG-007' } })).risk;
@@ -179,7 +179,7 @@ test("« J'ai déjà payé » : score de l'agent +30, nouvelle alerte AGENT", as
 
 test('Évasion : passe au 1er essai, règle proposée et testée, activée, bloquée au 2e essai', async () => {
   await demo.reset();
-  const run1 = red.start('EVASION', true);
+  const run1 = red.start({ variant: 'EVASION', shield: true });
   await red.wait();
   const t1 = await cashouts(run1.runId);
   assert.equal(t1.length, 6);
@@ -194,7 +194,7 @@ test('Évasion : passe au 1er essai, règle proposée et testée, activée, bloq
   const learn = (await get(AlertsService).list()).find((a: any) => a.actions.some((x: any) => x.name === 'activate_rule'));
   await get(AlertsController).approve(learn.id, {});
   assert.ok((await prisma.rule.findUnique({ where: { id: 'L1' } })).active);
-  const run2 = red.start('EVASION', true);
+  const run2 = red.start({ variant: 'EVASION', shield: true });
   await red.wait();
   const t2 = await cashouts(run2.runId);
   assert.equal(t2.length, 6);
@@ -269,7 +269,7 @@ test("Empreinte d'appareil : téléphone déjà utilisé ou émulateur → alert
 
 test('Réputation, « Est-ce une arnaque ? », délai de sécurité', async () => {
   await demo.reset();
-  const { runId } = red.start('BASE', false);
+  const { runId } = red.start({ variant: 'BASE', shield: false });
   await red.wait(); void runId;
   const illico = get(IllicoService);
   const mule = await prisma.customer.findFirst({ where: { name: 'Mule 1' } });
@@ -299,7 +299,7 @@ test('Réputation, « Est-ce une arnaque ? », délai de sécurité', async () =
 
 test("Rapport d'incident et copilote ingénieur", async () => {
   await demo.reset();
-  red.start('BASE', true);
+  red.start({ variant: 'BASE', shield: true });
   await red.wait();
   const main = (await get(AlertsService).list()).find((a: any) => a.entityType === 'TRANSACTION');
   const rep = await get(ReportService).build(main.id);
@@ -318,7 +318,7 @@ test('/demo/reset : retour à zéro complet', async () => {
   assert.equal(await prisma.alert.count(), 0);
   assert.equal(await prisma.customer.count({ where: { status: 'FROZEN' } }), 0);
   assert.equal(await prisma.transaction.count({ where: { isFraud: true } }), 0);
-  assert.equal(await prisma.customer.count(), 23);
+  assert.equal(await prisma.customer.count(), 26); // 15 clients + 2 comptes prêtés + 3 victimes + 6 expéditeurs de la variante
   assert.equal(await prisma.actionLog.count(), 0);
   assert.equal(await prisma.playbook.count({ where: { id: { in: ['PB-01', 'PB-02', 'PB-03', 'PB-04'] }, status: 'ACTIVE' } }), 4);
 });

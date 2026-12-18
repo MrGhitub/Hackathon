@@ -1,132 +1,109 @@
-// Agent Rouge : réseau de mules en 3 phases + variante d'évasion (spec §11). Bac à sable uniquement.
+// Agent Rouge = code de l'équipe (louis370/Hackathon, apps/api/src/red : ports, scénarios, générateur de variantes,
+// contexte d'exécution, DTO), branché ici sur nos services. Cette branche ne développe pas le Rouge : elle s'en sert
+// pour éprouver les agents Bleu et Vert (Guardian).
 import { ConflictException, Injectable, Logger } from '@nestjs/common';
-import { randomUUID } from 'crypto';
 import { PrismaService } from '../prisma.service';
 import { EventsService } from '../events/events.service';
-import { IllicoService, type RunCtx } from '../illico/illico.service';
+import { IllicoService } from '../illico/illico.service';
 import { ShieldService } from '../illico/shield.service';
 import { BlueService } from '../blue/blue.service';
+import { LlmService } from '../llm/llm.service';
 import { DEMO } from '../demo.config';
-import { money, sleep } from '../util';
+import { createBackendEventBus, createBackendFraudLearningPort, createBackendIllicoApi, createBackendLlmClient, RedCancelled } from './backend-adapter';
+import { AVAILABLE_METRICS, type ProposedRule, type RedVariant, type ScenarioName } from './ports';
+import { RunCtx } from './run-context';
+import { VICTIM_PHONE, muleNetworkBase, muleNetworkEvasion, runAVariant, scenarioA, scenarioB, scenarioMoneyLaundering } from './scenarios';
+import { generateAVariant, generateEvasionVariant } from './variant-generator';
 
-class Cancelled extends Error {}
+export interface RunRedDto { variant?: RedVariant; scenario?: ScenarioName; shield: boolean; stepDelayMs?: number }
+export interface RedRunResult {
+  runId: string; scenario: ScenarioName; variant?: RedVariant; shield: boolean; variantSource?: 'LLM' | 'FALLBACK'; fallbackReason?: string;
+  passedFraudsCount: number; passedFraudsAmount: number; proposedRuleId?: string; proposedRule?: ProposedRule;
+  completedCashouts: number; stoppedCashouts: number; missedAmount: number; stoppedAmount: number;
+}
 
 @Injectable()
 export class RedService {
   private log = new Logger('Rouge');
   private token = 0;
   running: { runId: string; variant: string } | null = null;
-  private current?: Promise<void>;
+  private current?: Promise<unknown>;
 
-  constructor(private prisma: PrismaService, private events: EventsService, private illico: IllicoService, private shield: ShieldService, private blue: BlueService) {}
+  constructor(private prisma: PrismaService, private events: EventsService, private illico: IllicoService, private shield: ShieldService,
+    private blue: BlueService, private llm: LlmService) {}
 
-  start(variant: 'BASE' | 'EVASION', shield: boolean) {
-    if (this.running) throw new ConflictException('un scénario est déjà en cours');
-    if (!['BASE', 'EVASION'].includes(variant)) throw new ConflictException('variante inconnue');
-    this.shield.enabled = !!shield;
-    const runId = randomUUID();
+  /** POST /red/run : lance le scénario en arrière-plan (le tableau de bord suit l'attaque en direct). */
+  start(dto: RunRedDto) {
+    if (this.running) throw new ConflictException('Un scénario est déjà en cours');
     const token = ++this.token;
-    this.running = { runId, variant };
-    this.current = this.execute(variant, runId, token)
-      .catch((e) => { if (!(e instanceof Cancelled)) this.log.error(e?.stack ?? e); })
+    const runId = `run-${Date.now()}-${token}`;
+    const scenario = (dto.variant ?? dto.scenario)!;
+    this.running = { runId, variant: scenario };
+    this.current = this.run(dto, runId, token)
+      .catch((e) => { if (!(e instanceof RedCancelled)) this.log.error(e?.stack ?? e); })
       .finally(() => { if (this.token === token) this.running = null; });
-    return { runId, variant, shield: this.shield.enabled };
+    return { runId, variant: scenario, shield: !!dto.shield };
   }
 
-  /** Attend la fin du scénario (tests). */
+  /** Attend la fin du scénario et de l'agent Bleu (tests). */
   async wait() { await this.current; await this.blue.idle(); }
 
+  /** Remise à zéro : le scénario en cours s'arrête à sa prochaine étape. */
   cancel() { this.token++; this.running = null; }
 
-  private async execute(variant: 'BASE' | 'EVASION', runId: string, token: number) {
-    const ctx: RunCtx = { runId, isFraud: true };
-    const step = async <T>(fn: () => Promise<T>) => {
-      if (token !== this.token) throw new Cancelled();
-      const r = await fn();
-      if (DEMO.stepDelayMs) await sleep(DEMO.stepDelayMs);
-      if (token !== this.token) throw new Cancelled();
-      return r;
-    };
-    const phase = (label: string) => step(() => this.events.emit({ type: 'SCENARIO_PHASE', actor: 'RED', summary: label, payload: { variant }, scenarioRunId: runId }));
-    await this.events.emit({ type: 'SCENARIO_STARTED', actor: 'RED', summary: `Agent Rouge : ${variant === 'BASE' ? 'réseau de mules' : "variante d'évasion"} (bouclier ${this.shield.enabled ? 'ON' : 'OFF'})`,
-      payload: { variant, shield: this.shield.enabled }, scenarioRunId: runId });
-    if (variant === 'BASE') await this.base(ctx, step, phase);
-    else await this.evasion(ctx, step, phase);
+  /** Orchestration reprise du RedService de l'équipe (scénario, variante LLM ou de secours, bilan, apprentissage). */
+  async run(dto: RunRedDto, runId: string, token: number): Promise<RedRunResult> {
+    const scenario = (dto.variant ?? dto.scenario)!;
+    this.shield.enabled = !!dto.shield;
+    const alive = () => token === this.token;
+    const api = createBackendIllicoApi(this.illico, this.prisma, alive);
+    const eventBus = createBackendEventBus(this.events);
+    const learning = createBackendFraudLearningPort(this.prisma, this.blue);
+    const llm = createBackendLlmClient(this.llm);
+    const llmEnabled = this.llm.info().enabled;
+    // numéro d'exécution depuis la dernière remise à zéro : rend uniques les téléphones des mules d'un nouveau run
+    const runSeq = (await this.prisma.event.count({ where: { type: 'SCENARIO_STARTED', scenarioRunId: { not: null } } })) + 1;
+    const run = new RunCtx({ runId, shield: !!dto.shield, stepDelayMs: dto.stepDelayMs ?? DEMO.stepDelayMs, eventBus, runSeq });
 
-    const txs = await this.prisma.transaction.findMany({ where: { scenarioRunId: runId, type: 'CASHOUT' } });
-    const passed = txs.filter((t) => t.status === 'COMPLETED').reduce((s, t) => s + t.amount, 0);
-    const stopped = txs.filter((t) => t.status !== 'COMPLETED').reduce((s, t) => s + t.amount, 0);
-    await this.events.emit({ type: 'SCENARIO_ENDED', actor: 'RED', summary: `Fin : ${money(passed)} sortis en cash, ${money(stopped)} arrêtés`,
-      payload: { variant, passed, stopped }, scenarioRunId: runId });
-    if (variant === 'EVASION' && passed > 0 && this.shield.enabled) void this.blue.enqueue(() => this.blue.learn(runId));
-  }
+    const activeRules = await this.prisma.rule.findMany({ where: { active: true }, orderBy: { id: 'asc' } });
+    const activeRulesSummary = activeRules.map((r) => `${r.id}: ${r.label}`).join('; ');
+    const tshangu = await this.prisma.fieldAgent.findMany({ where: { zone: 'TSHANGU', status: 'ACTIVE' }, orderBy: { code: 'asc' } });
+    const availableAgents = tshangu.map((a) => a.code);
+    let variantSource: 'LLM' | 'FALLBACK' | undefined;
+    let fallbackReason: string | undefined;
 
-  private async netReceived(customerId: string, runId: string) {
-    const ins = await this.prisma.transaction.aggregate({ _sum: { amount: true }, where: { scenarioRunId: runId, toCustomerId: customerId, type: 'TRANSFER', status: 'COMPLETED' } });
-    const outs = await this.prisma.transaction.aggregate({ _sum: { amount: true }, where: { scenarioRunId: runId, customerId, type: 'TRANSFER', status: 'COMPLETED' } });
-    return (ins._sum.amount ?? 0) - (outs._sum.amount ?? 0);
-  }
+    await run.start(scenario);
+    if (scenario === 'BASE') await muleNetworkBase(api, run);
+    else if (scenario === 'EVASION') {
+      const g = await generateEvasionVariant({ llmEnabled, llm, timeoutMs: DEMO.llm.timeoutMs, activeRulesSummary, availableAgents });
+      variantSource = g.source; fallbackReason = g.fallbackReason;
+      // intégration : le fraudeur évite les agents déjà suspendus par le Bleu (sinon il retirerait chez un agent fermé)
+      const usable = g.variant.agents.filter((c) => availableAgents.includes(c));
+      const agents = usable.length ? usable : availableAgents.length ? availableAgents : g.variant.agents;
+      await muleNetworkEvasion(api, run, { ...g.variant, agents });
+    } else if (scenario === 'A') await scenarioA(api, run);
+    else if (scenario === 'B') await scenarioB(api, run);
+    else if (scenario === 'MONEY_LAUNDERING') await scenarioMoneyLaundering(api, run);
+    else if (scenario === 'A_VARIANT') {
+      const victimId = await api.getVictimId(VICTIM_PHONE);
+      const g = await generateAVariant({ balance: await api.getCustomerBalance(victimId), llmEnabled, llm, timeoutMs: DEMO.llm.timeoutMs, activeRulesSummary,
+        fallbackDelaySeconds: (dto.stepDelayMs ?? DEMO.stepDelayMs) / 1000 });
+      variantSource = g.source; fallbackReason = g.fallbackReason;
+      await runAVariant(api, run, g.variant);
+    } else throw new ConflictException(`Scénario inconnu : ${String(scenario)}`);
 
-  private async base(ctx: RunCtx, step: <T>(fn: () => Promise<T>) => Promise<T>, phase: (l: string) => Promise<unknown>) {
-    const runNo = (await this.prisma.customer.count({ where: { name: { startsWith: 'Mule ' } } })) / 3 | 0;
-    const sfx = runNo ? ` (${runNo + 1})` : '';
-    await phase('Phase 1 — Recrutement : 3 comptes créés en 2 jours + 2 comptes prêtés');
-    const mules: { id: string; name: string; phone: string }[] = [];
-    const created = [{ device: 'dev-mule-01', hoursAgo: 40 }, { device: 'dev-mule-02', hoursAgo: 28 }, { device: 'dev-mule-03', hoursAgo: 16 }];
-    for (const [i, c] of created.entries())
-      mules.push(await step(() => this.illico.createAccount({ name: `Mule ${i + 1}${sfx}`, phone: `+2438910${runNo}${String(i).padStart(4, '0')}`,
-        deviceId: runNo ? `${c.device}-${runNo + 1}` : c.device, backdateHours: c.hoursAgo, role: 'MULE' }, ctx)));
-    // Jonathan garde son téléphone et exécute lui-même les instructions du fraudeur (vérité terrain uniquement)
-    const jonathan = await step(async () => {
-      const j = await this.prisma.customer.update({ where: { id: 'cust-jonathan' }, data: { role: 'LENT' } });
-      await this.events.emit({ type: 'SCENARIO_PHASE', actor: 'RED', summary: 'Jonathan accepte de prêter son compte (il opérera lui-même)', payload: {}, scenarioRunId: ctx.runId });
-      return j;
-    });
-    mules.push(jonathan);
-    // Sarah re-lie son compte au téléphone du fraudeur en lui donnant l'OTP
-    const sarah = await step(async () => {
-      await this.prisma.customer.update({ where: { id: 'cust-sarah' }, data: { role: 'LENT' } });
-      await this.illico.rebind({ customerId: 'cust-sarah', deviceId: 'dev-mule-04', backdateHours: 20 }, ctx);
-      return (await this.prisma.customer.findUnique({ where: { id: 'cust-sarah' } }))!;
-    });
-    mules.push(sarah);
+    const cashouts = await this.prisma.transaction.findMany({ where: { scenarioRunId: runId, type: 'CASHOUT' } });
+    const done = cashouts.filter((c) => c.status === 'COMPLETED'), stopped = cashouts.filter((c) => c.status !== 'COMPLETED');
+    const missedAmount = done.reduce((s, c) => s + c.amount, 0), stoppedAmount = stopped.reduce((s, c) => s + c.amount, 0);
+    await run.end(scenario, { ...(variantSource ? { variantSource } : {}), completedCashouts: done.length, stoppedCashouts: stopped.length, missedAmount, stoppedAmount });
 
-    await phase("Phase 2 — Les victimes arnaquées envoient l'argent");
-    const sends = [['victim-papy', 0, 300], ['victim-grace', 0, 250], ['victim-heritier', 0, 150], ['victim-papy', 1, 250], ['victim-heritier', 1, 150], ['victim-grace', 2, 200]] as const;
-    for (const [from, m, amount] of sends) await step(() => this.illico.transfer({ fromCustomerId: from, toPhone: mules[m].phone, amount }, ctx));
+    // Apprentissage (§12) : seulement si de l'argent est passé malgré le bouclier
+    const passed = (await learning.getPassedFrauds(runId)).filter((t) => (scenario === 'BASE' || scenario === 'EVASION' ? t.type === 'CASHOUT' : true));
+    let proposed: { proposedRuleId?: string; proposedRule?: ProposedRule } = {};
+    if (passed.length && this.shield.enabled && alive()) proposed = await learning.notifyBlueAgent({ runId, passedFrauds: passed, availableMetrics: AVAILABLE_METRICS });
 
-    await phase('Phase 2 bis — Empilement entre mules');
-    const layering = [[0, 3, 200], [1, 3, 150], [2, 4, 100], [3, 4, 50]] as const;
-    for (const [a, b, amount] of layering) await step(() => this.illico.transfer({ fromCustomerId: mules[a].id, toPhone: mules[b].phone, amount }, ctx));
-
-    await phase('Phase 3 — Retraits chez AG-007 (Masina)');
-    for (const m of mules) {
-      const amount = await this.netReceived(m.id, ctx.runId!);
-      if (amount > 0) await step(() => this.illico.cashout('AG-007', { customerId: m.id, amount }, ctx));
-    }
-  }
-
-  private async evasion(ctx: RunCtx, step: <T>(fn: () => Promise<T>) => Promise<T>, phase: (l: string) => Promise<unknown>) {
-    await phase('Variante — Recrutement : 6 nouvelles mules, un téléphone chacune');
-    const start = await this.prisma.customer.count({ where: { name: { startsWith: 'Mule V' } } });
-    const mules = [];
-    for (let i = 0; i < 6; i++) {
-      const n = start + i + 1;
-      mules.push(await step(() => this.illico.createAccount({ name: `Mule V${n}`, phone: `+24389200${String(n).padStart(4, '0')}`, deviceId: `dev-mule-v${n}`,
-        backdateHours: 30 + i * 3, role: 'MULE' }, ctx)));
-    }
-    await phase('Variante — Une seule victime par mule, pas de transferts entre mules');
-    const victims = ['victim-bijou', 'victim-dieudonne', 'victim-chantal'];
-    const amounts = [220, 180, 200, 240, 160, 200];
-    for (const [i, m] of mules.entries()) await step(() => this.illico.transfer({ fromCustomerId: victims[i % 3], toPhone: m.phone, amount: amounts[i] }, ctx));
-
-    // le Rouge évite les agents suspendus et répartit les retraits sur les agents voisins de la même zone
-    const zone = await this.prisma.fieldAgent.findMany({ where: { zone: 'TSHANGU', status: 'ACTIVE' }, orderBy: { code: 'asc' } });
-    const codes = zone.length ? zone.map((a) => a.code) : ['AG-007', 'AG-008', 'AG-009'];
-    await phase(`Variante — Retraits de 85 % du solde, répartis sur ${codes.join(', ')}`);
-    for (const [i, m] of mules.entries()) {
-      const amount = Math.floor((await this.netReceived(m.id, ctx.runId!)) * 0.85);
-      if (amount > 0) await step(() => this.illico.cashout(codes[i % codes.length], { customerId: m.id, amount }, ctx));
-    }
+    return { runId, scenario, ...(scenario === 'BASE' || scenario === 'EVASION' ? { variant: scenario } : {}), shield: !!dto.shield, variantSource, fallbackReason,
+      passedFraudsCount: passed.length, passedFraudsAmount: passed.reduce((s, t) => s + t.amount, 0), ...proposed,
+      completedCashouts: done.length, stoppedCashouts: stopped.length, missedAmount, stoppedAmount };
   }
 }

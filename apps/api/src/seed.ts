@@ -46,10 +46,12 @@ export async function seed(prisma: PrismaClient) {
     await mk(id, NORMAL[i], `+2438100000${String(i).padStart(2, '0')}`, between(30, 400) * DAY, between(80, 300));
     normals.push(id);
   }
-  // victimes : 3 pour le scénario de base, 3 pour la variante (ajout v2 : la variante a ses propres victimes)
+  // victimes : 3 pour le scénario de base ; 6 expéditeurs « jamais vus » pour la variante d'évasion
+  // (identifiants evasion-victim-01..06 attendus par les scénarios de l'agent Rouge de l'équipe)
   const victims = [
     ['victim-papy', 'Papy M.', 'ln', 800], ['victim-grace', 'Grâce N.', 'fr', 700], ['victim-heritier', 'Héritier K.', 'fr', 500],
-    ['victim-bijou', 'Bijou T.', 'fr', 1500], ['victim-dieudonne', 'Dieudonné L.', 'ln', 1500], ['victim-chantal', 'Chantal M.', 'fr', 1500],
+    ['evasion-victim-01', 'Bijou T.', 'fr', 900], ['evasion-victim-02', 'Dieudonné L.', 'ln', 900], ['evasion-victim-03', 'Chantal M.', 'fr', 900],
+    ['evasion-victim-04', 'Espérance K.', 'fr', 900], ['evasion-victim-05', 'Fidèle M.', 'ln', 900], ['evasion-victim-06', 'Grâcia B.', 'fr', 900],
   ] as const;
   for (const [i, [id, name, lang, bal]] of victims.entries())
     await mk(id, name, `+2438200000${i}`, between(200, 900) * DAY, bal, { role: 'VICTIM', lang });
