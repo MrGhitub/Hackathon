@@ -1,138 +1,51 @@
-# AGENT.md — MOKENGELI Repository Guide
+# AGENT.md — MOKENGELI (Agent Rouge)
 
-This repository hosts **MOKENGELI**, the agentic fraud-shield prototype for the Rawbank Hackathon (mule network detection and dismantling on a simulated illicocash wallet).
-
-> **Important:** All data is **100% fictional** (`SIMULATION`). Do not use real Rawbank/illicocash branding or real customer data.
+Ce document synthétise le contexte technique, l'architecture et les conventions de développement issues de [contexte.md](file:///home/monga/code/hackathon/contexte.md) et [document.pdf](file:///home/monga/code/hackathon/document.pdf) pour la partie **Agent Rouge (`RedModule`)**.
 
 ---
 
-## 1. Repository Structure
+## 1. Périmètre et principe fondamental
+L'Agent Rouge simule des attaques réalistes contre le faux portefeuille mobile *illicocash* de manière **autonome** (sans dépendre du reste de la codebase).
 
-```text
-.
-├── Project.md                 # Full hackathon specification & demo script
-├── AGENT.md                   # This guide
-├── .env.example               # Environment variables template
-├── package.json               # npm workspaces root (apps/api, packages/shared)
-├── packages/
-│   └── shared/                # Shared TypeScript types & enums (@mokengeli/shared)
-│       ├── events.ts          # Actor, EventType, MkEvent, RiskResult, GraphNode, GraphEdge
-│       └── index.ts           # Re-exports events + rule, transaction, and guardian types
-└── apps/
-    ├── api/                   # NestJS + Prisma + SQLite backend (port 3001)
-    │   ├── prisma/
-    │   │   ├── schema.prisma  # SQLite data model
-    │   │   ├── seed-data.ts   # Reusable seedDatabase() used by CLI seed & POST /demo/reset
-    │   │   └── seed.ts        # CLI entrypoint
-    │   ├── src/
-    │   │   ├── alerts/        # Alert management & human approve/reject execution
-    │   │   ├── blue/          # Blue defense agent (LLM tool loop + deterministic fallback)
-    │   │   ├── demo/          # /demo/reset, /demo/config, /demo/shield, /demo/llm
-    │   │   ├── events/        # Event persistence, SSE /stream, RuntimeConfigService
-    │   │   ├── graph/         # Union-Find cluster builder & GET /graph
-    │   │   ├── guardian/      # Field agent, victim (FR/LN), and lent-account notifications
-    │   │   ├── illico/        # Simulated illicocash accounts, device rebind, transfers, cashouts
-    │   │   ├── llm/           # Anthropic/OpenAI tool-calling client with timeout
-    │   │   ├── metrics/       # GET /metrics KPIs
-    │   │   ├── prisma/        # Global PrismaService
-    │   │   ├── red/           # Attack scenarios (BASE & EVASION)
-    │   │   ├── risk/          # Feature computation, rule evaluation (M3–M9, L1+), backtesting
-    │   │   └── rules/         # GET /rules, rule proposal & activation
-    │   └── test/
-    │       └── api.e2e.spec.ts
-    └── web/                   # Frontend directory tree (React + Vite + Tailwind, to be implemented)
-        └── src/
-            ├── components/
-            └── hooks/
-```
+* **Séparation stricte des rôles** : l'Agent Rouge exécute **uniquement** des actions malveillantes et émet des événements `RED`. Il ne calcule pas de score de risque et ne bloque/retient jamais de transactions (`HELD` / `BLOCKED` relèvent exclusivement du futur `RiskEngine` / Agent Bleu).
+  * Avec `shield: false` : les transactions simulées passent en `COMPLETED`.
+  * Avec `shield: true` (sans Agent Bleu branché) : les transactions restent en `PENDING` en attente d'analyse.
 
 ---
 
-## 2. Tech Stack & Runtime Rules
-
-- **Backend:** NestJS 10 + TypeScript + Prisma 5 + SQLite (`apps/api/prisma/dev.db`)
-- **Real-time:** Server-Sent Events (`GET /stream`)
-- **Shared Contract:** `packages/shared` (`@mokengeli/shared`), must be built before `apps/api` when types change
-- **Important TypeScript / NestJS note:** NestJS dependency injection relies on `emitDecoratorMetadata`. Do **not** run `apps/api` directly through `esbuild`/`tsx`—use `tsc`-compiled output (`npm run build:api`, `npm run dev:api`, `npm run test:api`).
-
----
-
-## 3. Common Commands
-
-Run from the repository root:
-
-```bash
-# Install workspace dependencies
-npm install
-
-# Build shared types (run after editing packages/shared/)
-npm run build:shared
-
-# Prisma schema & database setup (inside apps/api/)
-npm run prisma:generate
-npm run prisma:push
-npm run prisma:seed
-
-# Build & run backend API (http://localhost:3001)
-npm run build:api
-npm run dev:api
-
-# Run backend end-to-end tests
-npm run test:api
-```
-
-Environment configuration template is in `.env.example` (runtime file at `apps/api/.env`):
-- `DATABASE_URL="file:./dev.db"`
-- `LLM_PROVIDER=anthropic` (`anthropic` or `openai`)
-- `LLM_API_KEY=...`
-- `LLM_MODEL=...`
-- `LLM_TIMEOUT_MS=8000`
-- `LLM_ENABLED=true` (`false` forces deterministic fallbacks without external API calls)
-- `PORT=3001`
+## 2. Structure du projet
+* [packages/shared/events.ts](file:///home/monga/code/hackathon/packages/shared/events.ts) — Contrat partagé (`Actor`, `EventType`, `MkEvent`, `RiskResult`).
+* [apps/api/src/red/ports.ts](file:///home/monga/code/hackathon/apps/api/src/red/ports.ts) — Interfaces de découplage (`IllicoApi`, `EventBus`, `LlmClient`, `FraudLearningPort`, `ScenarioName`, `AVAILABLE_METRICS`).
+* [apps/api/src/red/run-context.ts](file:///home/monga/code/hackathon/apps/api/src/red/run-context.ts) — Moteur d'exécution `RunCtx` (`SCENARIO_STARTED`, `SCENARIO_ENDED`, `step()`, délai configurable).
+* [apps/api/src/red/scenarios.ts](file:///home/monga/code/hackathon/apps/api/src/red/scenarios.ts) — Scénarios d'attaque et helpers partagés (`performSimSwapLogin`, `createAndSpendVirtualCard`, `createAccounts`, `fundAccounts`).
+* [apps/api/src/red/variant-generator.ts](file:///home/monga/code/hackathon/apps/api/src/red/variant-generator.ts) — Génération de variantes via LLM, validation JSON stricte (max 6 transferts, somme $\le$ solde) et repli vers `HARDCODED_A_VARIANT`.
+* [apps/api/src/red/red.service.ts](file:///home/monga/code/hackathon/apps/api/src/red/red.service.ts) — Orchestrateur `RedService.run({ scenario, shield })` et hook post-scénario pour l'apprentissage.
+* [apps/api/src/red/mocks/mock-backend.ts](file:///home/monga/code/hackathon/apps/api/src/red/mocks/mock-backend.ts) — Mocks en mémoire (`MockIllicoApi`, `MockEventBus` avec `subscribe` SSE, `MockFraudLearningPort`).
+* [apps/api/src/red/dashboard.ts](file:///home/monga/code/hackathon/apps/api/src/red/dashboard.ts) — Serveur HTTP natif + console web temps réel (lancement des tests, scénarios, SSE `/api/stream`).
+* [apps/api/src/red/demo.ts](file:///home/monga/code/hackathon/apps/api/src/red/demo.ts) — Script CLI de démonstration.
+* [apps/api/src/red/__tests__/red.test.ts](file:///home/monga/code/hackathon/apps/api/src/red/__tests__/red.test.ts) — Suite de tests automatisés (`node --test`).
 
 ---
 
-## 4. Frozen API Endpoints (`apps/api`)
-
-| Method | Route | Description |
-|---|---|---|
-| `GET` | `/illico/accounts` | List customers and their `DeviceLink` sessions |
-| `POST` | `/illico/accounts` | Create customer `{ name, phone, deviceId, backdateHours?, role? }` |
-| `POST` | `/illico/device/rebind` | Rebind account to new device `{ customerId, deviceId, backdateHours?, markRole? }` (disables previous active link) |
-| `POST` | `/illico/transfers` | Transfer `{ fromCustomerId, toPhone, amount }` |
-| `GET` | `/illico/agents` | List field agents (`AG-001..AG-003`, `AG-007..AG-009`) |
-| `POST` | `/illico/agents/:code/cashout` | Cashout `{ customerId, amount }` evaluated by `RiskService` when shield is ON |
-| `GET` | `/graph` | Returns `{ nodes: GraphNode[], edges: GraphEdge[] }` |
-| `GET` | `/alerts` | List alerts with `pendingActions` |
-| `POST` | `/alerts/:id/approve` | Approve pending actions (optional `{ actionId }`) |
-| `POST` | `/alerts/:id/reject` | Reject pending actions (optional `{ actionId }`) |
-| `GET` | `/guardian/notifications` | List notifications for PhoneSimulator |
-| `POST` | `/guardian/field-agent/respond` | `{ notificationId, answer: 'REFUSED' \| 'PAID_ANYWAY' }` |
-| `POST` | `/guardian/customer/respond` | `{ notificationId, answer: 'SCAMMED' \| 'LEGIT' \| 'LENT' \| 'NOT_RECOGNIZED', testimony? }` |
-| `GET` | `/rules` | List rules (`M3`–`M9` base, `L1+` learned) with backtest stats |
-| `POST` | `/rules/:id/activate` | Activate a proposed learned rule |
-| `POST` | `/red/run` | Run scenario `{ variant: 'BASE' \| 'EVASION', shield: boolean, stepDelayMs?: number }` |
-| `GET` | `/metrics` | KPI snapshot (`savedAmount`, `lostAmount`, `detectionDelaySec`, `frozenAccounts`, `suspendedAgents`, `falsePositives`, etc.) |
-| `GET` | `/stream` | SSE stream of `MkEvent` |
-| `GET` | `/events` | Recent persisted events (`?limit=100`) |
-| `POST` | `/demo/reset` | Reset database to initial seed and reset runtime toggles |
-| `GET` / `POST` | `/demo/config`, `/demo/shield`, `/demo/llm` | Inspect or toggle `shieldEnabled` / `llmEnabled` |
+## 3. Commandes utiles
+Le projet s'exécute directement avec **Node 26** natif (sans installation de dépendances externes) :
+* `npm test` — Lance les 8 tests automatisés (`node --test apps/api/src/red/__tests__/red.test.ts`).
+* `npm run demo` — Exécute les scénarios de démonstration en ligne de commande.
+* `npm run dashboard` — Démarre le dashboard web de l'Agent Rouge sur `http://localhost:3030` (configurable via `PORT`).
 
 ---
 
-## 5. Architecture & Core Invariants
+## 4. Scénarios implémentés
+1. **`A`** : Vol de compte par SIM swap sur `+243810000001`, interception d'OTP, connexion sur nouvel appareil, transfert de `800 $`, création de carte virtuelle et achat de `300 $`.
+2. **`B`** : Réseau de 5 mules créées avec le même `selfieHash`, alimentées à `250 $` puis retraits chez `AG-007`.
+3. **`A_VARIANT`** : Variante générée par LLM (ou `HARDCODED_A_VARIANT` en fallback : 4 transferts de `190 $` depuis un appareil enregistré depuis > 24 h).
+4. **`MONEY_LAUNDERING`** : Création de nombreux comptes déposeurs (8 par défaut, paramétrables) + 1 compte final collecteur (`+243839999999`), dépôts fractionnés (`200 $`), redirection de tous les fonds vers le compte final (`1 600 $`), puis intégration (retrait chez `AG-007` + carte virtuelle).
 
-1. **Deterministic Blocking, Optional LLM:**
-   Cashout risk scoring (`ALLOW < 40`, `VERIFY 40–69`, `HOLD >= 70`) is deterministic and must always work when `LLM_ENABLED=false` or when the LLM times out.
-2. **Ground Truth Isolation:**
-   `Customer.role` (`CUSTOMER | VICTIM | MULE | LENT`) and `Transaction.isFraud` are ground truth used by `RedService`, `MetricsService`, and backtesting—never read by `RiskService` or `FeaturesService`.
-3. **Human-in-the-Loop Heavy Actions:**
-   `freeze_cluster`, `suspend_agent_float`, and `activate_rule` always require human validation via `/alerts/:id/approve` or `/rules/:id/activate`.
-4. **Device Session & Channel Safety:**
-   Each account has at most one active `DeviceLink`. When an account has been rebound (e.g., Sarah `cust-sarah`), `GuardianService.askAccountHolders` sends via `SMS` rather than `APP` so the fraudster's phone does not receive the warning.
-5. **Adaptive Graph & Learning Loop:**
-   - Base scenario links mules via transfers from `< 7 days` accounts and anomalous/rebound old accounts.
-   - `EVASION` uses 1 victim per mule, 85% cashout, no inter-mule transfers, and 3 neighboring `TSHANGU` agents (`AG-007`, `AG-008`, `AG-009`).
-   - Once `L1` (`sync_cashout_accounts_2h >= 3`, weight `60`) is proposed, backtested (`< 5%` FP rate), and activated, `GraphService` automatically enables `linkOnSyncCashout` so synchronized cashouts link together in the graph.
-6. **Reset Consistency:**
-   Both `npm run prisma:seed` and `POST /demo/reset` share `seedDatabase()` in `apps/api/prisma/seed-data.ts`—never duplicate seed logic elsewhere.
+---
+
+## 5. Conventions de code et intégration NestJS
+* **Compatibilité Node 26 native** : ne pas utiliser de fonctionnalités TypeScript nécessitant une compilation préalable (pas d'`enum`, pas de *parameter properties* dans les constructeurs).
+* **Contrat figé** : conserver [packages/shared/events.ts](file:///home/monga/code/hackathon/packages/shared/events.ts) intact pour rester compatible avec le reste du futur monorepo.
+* **Intégration dans NestJS** :
+  1. Remplacer `MockIllicoApi`, `MockEventBus` et `MockFraudLearningPort` par des adaptateurs injectant les vrais services (`IllicoService`, `TelcoService`, `EventsService`, `BlueService`, `PrismaService`) via [ports.ts](file:///home/monga/code/hackathon/apps/api/src/red/ports.ts).
+  2. Exposer `POST /red/run` dans un `RedController` appelant `RedService.run(dto)`.

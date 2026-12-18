@@ -1,178 +1,207 @@
-import { ConflictException, Injectable, Logger } from '@nestjs/common';
-import { ScenarioVariant } from '@mokengeli/shared';
-import { BlueService } from '../blue/blue.service';
-import { EventsService } from '../events/events.service';
-import { RuntimeConfigService } from '../events/runtime-config.service';
-import { IllicoService } from '../illico/illico.service';
-import { LlmService } from '../llm/llm.service';
-import { PrismaService } from '../prisma/prisma.service';
 import {
-  createIllicoApi,
-  EvasionPlan,
+  AVAILABLE_METRICS,
+  type EventBus,
+  type FraudLearningPort,
+  type IllicoApi,
+  type LlmClient,
+  type RedVariant,
+  type ScenarioName,
+} from './ports.ts';
+import { RunCtx } from './run-context.ts';
+import {
+  VICTIM_PHONE,
   muleNetworkBase,
   muleNetworkEvasion,
-  ScenarioRunner,
-} from './scenarios';
+  runAVariant,
+  scenarioA,
+  scenarioB,
+  scenarioMoneyLaundering,
+} from './scenarios.ts';
+import {
+  generateAVariant,
+  generateEvasionVariant,
+} from './variant-generator.ts';
 
-@Injectable()
+export interface RunRedDto {
+  /** v2 : BASE | EVASION (endpoint figé POST /red/run { variant, shield }). */
+  variant?: RedVariant;
+  /** v1 / compatibilité : A | B | A_VARIANT | MONEY_LAUNDERING (ou BASE/EVASION). */
+  scenario?: ScenarioName;
+  shield: boolean;
+}
+
+export interface RedRunResult {
+  runId: string;
+  scenario: ScenarioName;
+  variant?: RedVariant;
+  shield: boolean;
+  variantSource?: 'LLM' | 'FALLBACK';
+  fallbackReason?: string;
+  passedFraudsCount: number;
+  passedFraudsAmount: number;
+  proposedRuleId?: string;
+}
+
+export interface RedServiceConfig {
+  api: IllicoApi;
+  eventBus: EventBus;
+  learning?: FraudLearningPort;
+  llm?: LlmClient;
+  llmEnabled?: boolean;
+  llmTimeoutMs?: number;
+  stepDelayMs?: number;
+  activeRulesSummary?: string;
+}
+
+const VALID_VARIANTS = new Set<RedVariant>(['BASE', 'EVASION']);
+const VALID_SCENARIOS = new Set<ScenarioName>([
+  'BASE',
+  'EVASION',
+  'A',
+  'B',
+  'A_VARIANT',
+  'MONEY_LAUNDERING',
+]);
+
+/**
+ * Orchestrateur principal de l'Agent Rouge (compatible NestJS et exécution autonome).
+ * - v2 : POST /red/run { variant: 'BASE' | 'EVASION', shield }
+ * - compatibilité v1 : { scenario: 'A' | 'B' | 'A_VARIANT' | 'MONEY_LAUNDERING', shield }
+ */
 export class RedService {
-  private readonly logger = new Logger(RedService.name);
-  private running = false;
-  private runCounter = 0;
+  private readonly api: IllicoApi;
+  private readonly eventBus: EventBus;
+  private readonly learning?: FraudLearningPort;
+  private readonly llm?: LlmClient;
+  private readonly llmTimeoutMs: number;
+  private readonly stepDelayMs: number;
 
-  constructor(
-    private readonly prisma: PrismaService,
-    private readonly illico: IllicoService,
-    private readonly events: EventsService,
-    private readonly config: RuntimeConfigService,
-    private readonly blue: BlueService,
-    private readonly llm: LlmService,
-  ) {}
+  public shieldEnabled = true;
+  public llmEnabled: boolean;
+  public activeRulesSummary?: string;
+  private runSeq = 1;
 
-  resetCounter() {
-    this.runCounter = 0;
+  constructor(config: RedServiceConfig) {
+    this.api = config.api;
+    this.eventBus = config.eventBus;
+    this.learning = config.learning;
+    this.llm = config.llm;
+    this.llmEnabled = config.llmEnabled ?? true;
+    this.llmTimeoutMs = config.llmTimeoutMs ?? 8000;
+    this.stepDelayMs = config.stepDelayMs ?? 1500;
+    this.activeRulesSummary = config.activeRulesSummary;
   }
 
-  async runScenario(params: { variant: ScenarioVariant; shield: boolean; stepDelayMs?: number }) {
-    if (this.running) {
-      throw new ConflictException('Un scénario est déjà en cours');
+  setLlmEnabled(enabled: boolean): void {
+    this.llmEnabled = enabled;
+  }
+
+  setActiveRulesSummary(summary: string): void {
+    this.activeRulesSummary = summary;
+  }
+
+  async run(dto: RunRedDto): Promise<RedRunResult> {
+    const scenario: ScenarioName | undefined = dto.variant ?? dto.scenario;
+    if (!scenario) {
+      throw new Error('Champ variant ou scenario requis');
+    }
+    if (
+      !VALID_VARIANTS.has(scenario as RedVariant) &&
+      !VALID_SCENARIOS.has(scenario)
+    ) {
+      throw new Error(`Scénario inconnu: ${String(scenario)}`);
     }
 
-    this.running = true;
-    this.runCounter += 1;
-    const runSeq = this.runCounter;
-    const runId = `run-${Date.now()}-${runSeq}`;
-    const stepDelayMs = params.stepDelayMs ?? 1500;
-
-    this.config.setShield(params.shield);
-    this.config.markScenarioStart();
-
-    const api = createIllicoApi(this.illico, this.prisma, { isFraud: true, runId });
-
-    const sleep = (ms: number) => (ms > 0 ? new Promise((r) => setTimeout(r, ms)) : Promise.resolve());
-
-    const runner: ScenarioRunner = {
+    this.shieldEnabled = dto.shield;
+    const runId = `run-${this.runSeq++}`;
+    const run = new RunCtx({
       runId,
-      phase: async (title: string) => {
-        await this.events.emit({
-          type: 'SCENARIO_PHASE',
-          actor: 'RED',
-          summary: title,
-          payload: { variant: params.variant, title },
-          scenarioRunId: runId,
-        });
-      },
-      step: async <T>(label: string, fn: () => Promise<T>): Promise<T> => {
-        const result = await fn();
-        await sleep(stepDelayMs);
-        return result;
-      },
-    };
+      shield: dto.shield,
+      stepDelayMs: this.stepDelayMs,
+      eventBus: this.eventBus,
+    });
 
-    try {
-      await this.events.emit({
-        type: 'SCENARIO_STARTED',
-        actor: 'RED',
-        summary: `Scénario ${params.variant} lancé (Bouclier ${params.shield ? 'ON' : 'OFF'})`,
-        payload: { variant: params.variant, shield: params.shield, runId },
-        scenarioRunId: runId,
+    let variantSource: 'LLM' | 'FALLBACK' | undefined;
+    let fallbackReason: string | undefined;
+
+    await run.start(scenario);
+
+    if (scenario === 'BASE') {
+      await muleNetworkBase(this.api, run);
+    } else if (scenario === 'EVASION') {
+      const generated = await generateEvasionVariant({
+        llmEnabled: this.llmEnabled,
+        llm: this.llm,
+        timeoutMs: this.llmTimeoutMs,
+        activeRulesSummary: this.activeRulesSummary,
       });
-
-      if (params.variant === 'BASE') {
-        await muleNetworkBase(api, this.prisma, runner, runSeq);
-      } else {
-        const plan = await this.buildEvasionPlan();
-        await muleNetworkEvasion(api, this.prisma, runner, runSeq, plan);
-      }
-
-      const cashouts = await this.prisma.transaction.findMany({
-        where: { scenarioRunId: runId, type: 'CASHOUT' },
+      variantSource = generated.source;
+      fallbackReason = generated.fallbackReason;
+      await muleNetworkEvasion(this.api, run, generated.variant);
+    } else if (scenario === 'A') {
+      await scenarioA(this.api, run);
+    } else if (scenario === 'B') {
+      await scenarioB(this.api, run);
+    } else if (scenario === 'MONEY_LAUNDERING') {
+      await scenarioMoneyLaundering(this.api, run);
+    } else if (scenario === 'A_VARIANT') {
+      const victimId = await this.api.getVictimId(VICTIM_PHONE);
+      const balance = await this.api.getCustomerBalance(victimId);
+      const generated = await generateAVariant({
+        balance,
+        llmEnabled: this.llmEnabled,
+        llm: this.llm,
+        timeoutMs: this.llmTimeoutMs,
+        fallbackDelaySeconds: this.stepDelayMs / 1000,
       });
-      const completed = cashouts.filter((c) => c.status === 'COMPLETED');
-      const heldOrBlocked = cashouts.filter((c) => c.status === 'HELD' || c.status === 'BLOCKED');
-      const missedAmount = completed.reduce((s, c) => s + c.amount, 0);
-      const stoppedAmount = heldOrBlocked.reduce((s, c) => s + c.amount, 0);
+      variantSource = generated.source;
+      fallbackReason = generated.fallbackReason;
+      await runAVariant(this.api, run, generated.variant);
+    } else {
+      throw new Error(`Scénario inconnu: ${String(scenario)}`);
+    }
 
-      await this.events.emit({
-        type: 'SCENARIO_ENDED',
-        actor: 'RED',
-        summary:
-          completed.length > 0
-            ? `${params.variant} terminé : ${missedAmount} $ sont passés (${completed.length}/${cashouts.length} retraits)`
-            : `${params.variant} bloqué : ${stoppedAmount} $ sauvés (${heldOrBlocked.length}/${cashouts.length} retraits stoppés)`,
-        payload: {
+    await run.end(scenario, {
+      ...(variantSource ? { variantSource } : {}),
+    });
+
+    // Boucle d'apprentissage post-scénario (§12) :
+    // vérité terrain (isFraud) vs transactions COMPLETED -> agent Bleu.
+    let passedFraudsCount = 0;
+    let passedFraudsAmount = 0;
+    let proposedRuleId: string | undefined;
+    if (this.learning) {
+      const allPassed = await this.learning.getPassedFrauds(runId);
+      // En v2 seuls les retraits sont évalués par le RiskEngine : ce sont les
+      // transactions frauduleuses réellement « passées » (cash sorti).
+      const passedFrauds =
+        scenario === 'BASE' || scenario === 'EVASION'
+          ? allPassed.filter((tx) => tx.type === 'CASHOUT')
+          : allPassed;
+      passedFraudsCount = passedFrauds.length;
+      passedFraudsAmount = passedFrauds.reduce((sum, tx) => sum + tx.amount, 0);
+      if (passedFrauds.length > 0) {
+        const res = await this.learning.notifyBlueAgent({
           runId,
-          variant: params.variant,
-          shield: params.shield,
-          completedCount: completed.length,
-          stoppedCount: heldOrBlocked.length,
-          missedAmount,
-          stoppedAmount,
-        },
-        scenarioRunId: runId,
-      });
-
-      // Step 7 learning loop: if shield is ON and EVASION frauds slipped through before any learned rule is active, Blue proposes a new rule!
-      let proposedRule: any = null;
-      const hasActiveLearnedRule =
-        (await this.prisma.rule.count({ where: { source: 'LEARNED', active: true } })) > 0;
-      if (params.variant === 'EVASION' && params.shield && completed.length > 0 && !hasActiveLearnedRule) {
-        proposedRule = await this.blue.learnFromMissedFrauds(completed.map((c) => c.id));
+          passedFrauds,
+          availableMetrics: AVAILABLE_METRICS,
+        });
+        proposedRuleId = res.proposedRuleId;
       }
-
-      return {
-        runId,
-        variant: params.variant,
-        shield: params.shield,
-        completedCashouts: completed.length,
-        stoppedCashouts: heldOrBlocked.length,
-        missedAmount,
-        stoppedAmount,
-        proposedRule,
-      };
-    } finally {
-      this.running = false;
     }
-  }
 
-  private async buildEvasionPlan(): Promise<EvasionPlan> {
-    const defaultPlan: EvasionPlan = {
-      agents: ['AG-007', 'AG-008', 'AG-009'],
-      withdrawRatio: 0.85,
-      senderPerMule: 1,
+    return {
+      runId,
+      scenario,
+      ...(VALID_VARIANTS.has(scenario as RedVariant)
+        ? { variant: scenario as RedVariant }
+        : {}),
+      shield: dto.shield,
+      variantSource,
+      fallbackReason,
+      passedFraudsCount,
+      passedFraudsAmount,
+      proposedRuleId,
     };
-
-    if (!this.llm.isEnabled()) return defaultPlan;
-
-    try {
-      const activeRules = await this.prisma.rule.findMany({ where: { active: true } });
-      const existingAgents = await this.prisma.fieldAgent.findMany({ where: { status: 'ACTIVE' } });
-      const validCodes = new Set(existingAgents.map((a) => a.code));
-
-      const proposal = await this.llm.tryJsonPrompt<EvasionPlan>(
-        `Tu es l'agent Rouge (simulation). Propose un plan d'évasion JSON pour contourner les règles actives : { "agents": ["AG-007", "AG-008", "AG-009"], "withdrawRatio": 0.85, "senderPerMule": 1 }.`,
-        `Règles actives : ${JSON.stringify(activeRules.map((r) => ({ id: r.id, label: r.label })))}. Agents disponibles : ${[...validCodes].join(', ')}.`,
-      );
-
-      if (
-        proposal &&
-        Array.isArray(proposal.agents) &&
-        proposal.agents.length >= 2 &&
-        proposal.agents.every((c) => validCodes.has(c)) &&
-        typeof proposal.withdrawRatio === 'number' &&
-        proposal.withdrawRatio >= 0.5 &&
-        proposal.withdrawRatio <= 0.9
-      ) {
-        return {
-          agents: proposal.agents.slice(0, 3),
-          withdrawRatio: proposal.withdrawRatio,
-          senderPerMule: 1,
-        };
-      }
-    } catch (err) {
-      this.logger.warn(`Red LLM plan fallback: ${(err as Error).message}`);
-    }
-
-    return defaultPlan;
   }
 }
