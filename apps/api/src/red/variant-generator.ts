@@ -1,11 +1,11 @@
-import type { LlmClient } from './ports.ts';
+import type { LlmClient } from './ports';
 import {
   HARDCODED_A_VARIANT,
   HARDCODED_EVASION_VARIANT,
   KNOWN_AGENT_CODES,
   type EvasionPlan,
   type VariantPlan,
-} from './scenarios.ts';
+} from './scenarios';
 
 export const RED_VARIANT_SYSTEM_PROMPT = `Tu es l'équipe rouge d'un exercice de simulation antifraude bancaire.
 Réponds uniquement avec un objet JSON valide au format :

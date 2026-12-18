@@ -1,4 +1,4 @@
-import type { EventBus, RedCallContext, ScenarioName } from './ports.ts';
+import type { EventBus, RedCallContext, ScenarioName } from './ports';
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -7,6 +7,7 @@ export interface RunCtxOptions {
   shield: boolean;
   stepDelayMs?: number;
   eventBus: EventBus;
+  runSeq?: number;
 }
 
 /**
@@ -15,6 +16,7 @@ export interface RunCtxOptions {
  */
 export class RunCtx {
   public readonly runId: string;
+  public readonly runSeq: number;
   public readonly ctx: RedCallContext;
   private readonly stepDelayMs: number;
   private readonly eventBus: EventBus;
@@ -25,6 +27,7 @@ export class RunCtx {
 
   constructor(options: RunCtxOptions) {
     this.runId = options.runId;
+    this.runSeq = options.runSeq ?? 1;
     this.ctx = {
       shield: options.shield,
       runId: options.runId,
@@ -48,7 +51,12 @@ export class RunCtx {
       actor: 'RED',
       scenarioRunId: this.runId,
       summary: `Scénario ${scenario} démarré (bouclier ${this.ctx.shield ? 'ON' : 'OFF'})`,
-      payload: { scenario, shield: this.ctx.shield },
+      payload: {
+        scenario,
+        variant: scenario,
+        shield: this.ctx.shield,
+        runId: this.runId,
+      },
     });
   }
 
@@ -64,7 +72,7 @@ export class RunCtx {
       actor: 'RED',
       scenarioRunId: this.runId,
       summary: label,
-      payload: { phase: label, ...extra },
+      payload: { phase: label, title: label, ...extra },
     });
   }
 
@@ -86,7 +94,7 @@ export class RunCtx {
       actor: 'RED',
       scenarioRunId: this.runId,
       summary: `Scénario ${scenario} terminé`,
-      payload: { scenario, ...extra },
+      payload: { scenario, variant: scenario, ...extra },
     });
   }
 }

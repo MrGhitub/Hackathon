@@ -14,8 +14,6 @@
     "prisma:push": "npm --workspace=@mokengeli/api run prisma:push",
     "prisma:seed": "npm --workspace=@mokengeli/api run prisma:seed",
     "test:api": "npm --workspace=@mokengeli/api run test",
-    "test": "node --test apps/api/src/red/__tests__/red.test.ts",
-    "demo": "node apps/api/src/red/demo.ts",
-    "dashboard": "node apps/api/src/red/dashboard.ts"
+    "test": "npm run test:api"
   }
 }
