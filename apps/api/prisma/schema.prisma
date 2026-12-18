@@ -1,0 +1,167 @@
+// Schéma MOKENGELI v2 (spec §7.1) + petits ajouts notés dans DECISIONS.md
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "sqlite"
+  url      = env("DATABASE_URL")
+}
+
+model Customer {
+  id        String       @id @default(cuid())
+  name      String
+  phone     String       @unique
+  lang      String       @default("fr") // fr | ln
+  balance   Float        @default(0)
+  avgInflow Float        @default(50) // reçu moyen sur 24 h (règle M8)
+  role      String       @default("CUSTOMER") // CUSTOMER | VICTIM | MULE | LENT (vérité terrain, jamais lue par le moteur)
+  status    String       @default("ACTIVE") // ACTIVE | FROZEN
+  createdAt DateTime     @default(now())
+  devices   DeviceLink[]
+}
+
+model DeviceLink {
+  id         String   @id @default(cuid())
+  deviceId   String
+  customerId String
+  active     Boolean  @default(true) // une seule liaison active par compte
+  rebound    Boolean  @default(false) // ajout : liaison créée par une re-liaison
+  firstSeen  DateTime @default(now())
+  customer   Customer @relation(fields: [customerId], references: [id])
+
+  @@unique([deviceId, customerId])
+}
+
+model FieldAgent {
+  id     String @id @default(cuid())
+  code   String @unique // AG-007
+  name   String
+  zone   String // TSHANGU, LUKUNGA...
+  float  Float
+  status String @default("ACTIVE") // ACTIVE | SUSPENDED
+  risk   Int    @default(0)
+}
+
+model Transaction {
+  id            String    @id @default(cuid())
+  type          String // TRANSFER | CASHOUT
+  customerId    String // émetteur
+  toCustomerId  String?
+  toPhone       String?
+  agentCode     String?
+  amount        Float
+  status        String // PENDING | HELD | COMPLETED | BLOCKED
+  riskScore     Int       @default(0)
+  reasons       String    @default("[]")
+  isFraud       Boolean   @default(false) // vérité terrain posée par le Rouge
+  scenarioRunId String?
+  createdAt     DateTime  @default(now())
+  resolvedAt    DateTime?
+}
+
+model Alert {
+  id          String   @id @default(cuid())
+  entityType  String // TRANSACTION | CLUSTER | AGENT
+  entityId    String
+  clusterIds  String   @default("[]")
+  score       Int
+  reasons     String
+  explanation String?
+  status      String   @default("OPEN") // OPEN | RESOLVED
+  severity    Int      @default(2) // ajout : 1 | 2 | 3 (max des playbooks déclenchés)
+  escalated   Boolean  @default(false) // ajout : relayée aux ingénieurs (niveau 3)
+  playbooks   String   @default("[]") // ajout : ids des playbooks déclenchés
+  createdAt   DateTime @default(now())
+}
+
+model PendingAction {
+  id        String   @id @default(cuid())
+  alertId   String
+  name      String // freeze_cluster | suspend_agent_float | activate_rule
+  args      String // JSON
+  rationale String
+  status    String   @default("PENDING") // PENDING | APPROVED | REJECTED
+  level     Int      @default(3) // ajout : 2 = exécutée seule à autoAt sans décision ; 3 = attend un ingénieur
+  autoAt    DateTime? // ajout
+  playbookId String? // ajout
+  decidedBy String? // ajout : HUMAN | AUTO
+  createdAt DateTime @default(now())
+}
+
+// Ajout « politique » : document de politique de sécurité importé
+model Policy {
+  id        String   @id @default(cuid())
+  name      String
+  filename  String?
+  text      String
+  mode      String   @default("PARSER") // LLM | PARSER | SEED
+  report    String   @default("[]") // JSON : passages non traduits
+  createdAt DateTime @default(now())
+}
+
+// Ajout « politique » : playbook = conditions + niveau de gravité + actions (liste fermée)
+model Playbook {
+  id          String   @id // PB-01...
+  policyId    String?
+  name        String
+  description String   @default("")
+  conditions  String // JSON Condition[]
+  severity    Int // 1 | 2 | 3
+  actions     String // JSON PlaybookAction[]
+  status      String   @default("PROPOSED") // PROPOSED | ACTIVE | DISABLED
+  excerpt     String?
+  backtest    String? // JSON
+  createdAt   DateTime @default(now())
+}
+
+// Ajout « politique » : journal de toutes les actions exécutées, avec de quoi les annuler
+model ActionLog {
+  id         String    @id @default(cuid())
+  alertId    String?
+  playbookId String?
+  name       String
+  args       String // JSON
+  level      Int       @default(1)
+  mode       String // AUTO | AFTER_DELAY | APPROVED
+  actor      String // BLUE | HUMAN
+  summary    String
+  undo       String? // JSON ; null = non annulable (message déjà envoyé)
+  status     String    @default("DONE") // DONE | ROLLED_BACK
+  rolledBackAt DateTime?
+  rollbackNote String?
+  createdAt  DateTime  @default(now())
+}
+
+model Rule {
+  id         String  @id // M3..M9, L1..
+  label      String
+  definition String // JSON (§8.2)
+  weight     Int
+  source     String  @default("BASE") // BASE | LEARNED
+  active     Boolean @default(true)
+  backtest   String? // JSON
+}
+
+model Notification {
+  id        String   @id @default(cuid())
+  target    String // FIELD_AGENT | CUSTOMER
+  targetId  String // code agent ou id client
+  channel   String   @default("APP") // ajout : APP | SMS
+  kind      String   @default("INFO") // ajout : FIELD_AGENT_WARNING | VICTIM | LENT_APP | LENT_SMS | PREVENTION | INFO
+  title     String   @default("MOKENGELI")
+  message   String
+  txId      String?
+  answer    String?
+  createdAt DateTime @default(now())
+}
+
+model Event {
+  id            String   @id @default(cuid())
+  type          String
+  actor         String
+  summary       String
+  payload       String
+  scenarioRunId String?
+  createdAt     DateTime @default(now())
+}
